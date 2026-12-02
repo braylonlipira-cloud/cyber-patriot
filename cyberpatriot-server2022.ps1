@@ -146,7 +146,10 @@ function Show-PasswordPolicy {
     if ($script:IsDC) { Warn 'Domain password policy is audit-only here; review domain GPO and fine-grained policies.'; Show-DomainUsers; return }
     Invoke-Native 'net.exe' @('accounts')
     Warn 'Local policy affects local accounts. Domain GPO may override it; existing passwords are not strengthened automatically.'
-    $choice = Read-Key '[P]assword rules [L]ockout rules [B]ack: '
+    Say ''
+    Say '  P  Password rules                L  Lockout rules'
+    Say '  B  Back'
+    $choice = Read-Key 'Select: '
     $settings = [ordered]@{}
     if ($choice -eq 'P') {
         $settings.MinimumPasswordLength = Read-Number 'Minimum length (1-14)' 1 14 14
@@ -277,11 +280,12 @@ function Show-FileSearch {
     Say "Report: $file | Inaccessible paths/errors: $($errors.Count). No files deleted."
 }
 function Show-ExtraHardening {
-    Say 'L disables LLMNR fallback name resolution. Check that required hosts resolve through DNS.'
-    Say 'S requires signing on outbound SMB connections. Older or guest-only shares may stop working.'
-    Say 'P records Windows PowerShell script contents, which can include secrets.'
-    Say 'F records dropped packets in Windows Firewall logs.'
-    switch (Read-Key '[L] LLMNR  [S] SMB client signing  [P] PowerShell logging  [F] Firewall logging  [B] Back: ') {
+    Say ''
+    Say 'Extra hardening'
+    Say '  L  Disable LLMNR                 S  Require SMB client signing'
+    Say '  P  PowerShell logging            F  Firewall logging'
+    Say '  B  Back'
+    switch (Read-Key 'Select: ') {
         'L' {
             if (Confirm 'Disable LLMNR on this machine after checking required DNS names?') {
                 Invoke-Change 'Disable LLMNR' {
@@ -291,6 +295,7 @@ function Show-ExtraHardening {
             }
         }
         'S' {
+            Say 'Older or guest-only shares may stop working.'
             Get-SmbClientConfiguration | Select-Object RequireSecuritySignature | Format-List | Out-Host
             if (Confirm 'Require SMB client signing after checking that required file servers support it?') {
                 Invoke-Change 'Require outbound SMB signing' {
@@ -304,6 +309,7 @@ function Show-ExtraHardening {
             }
         }
         'P' {
+            Say 'Script block logging records script contents, which can include secrets.'
             if (Confirm 'Enable Windows PowerShell script block logging after checking log access and handling of secrets?') {
                 Invoke-Change 'Enable Windows PowerShell script block logging' {
                     Set-RegistryDword 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' 'EnableScriptBlockLogging' 1
@@ -329,6 +335,27 @@ function Show-ExtraHardening {
     }
 }
 
+function Show-MainMenu {
+    Write-Host @'
+
+CyberPatriot | Windows Server 2022
+
+  Review
+    3  Users                         1  System inventory
+    F  Find files
+
+  Hardening
+    2  Extra hardening               4  Password & lockout
+    5  Firewall                      6  Remote Desktop
+    7  File sharing (SMB)            8  Security options
+    9  Audit logging                 D  Defender
+    S  Services                      U  Windows Update
+
+    B  Backups                       Q  Quit
+
+'@
+}
+
 function Start-Helper {
     if (-not [Environment]::Is64BitProcess) { throw 'Open 64-bit Windows PowerShell.' }
     if ($PSVersionTable.PSEdition -ne 'Desktop') { throw 'Use Windows PowerShell 5.1 (powershell.exe), not PowerShell 7.' }
@@ -344,17 +371,13 @@ function Start-Helper {
     if ($Host.Name -ne 'ConsoleHost') { throw 'Use the normal Windows PowerShell console; single-key menus are not supported in ISE.' }
     New-PrivateSession
     Say "Server 2022 helper | Reports and snapshots: $script:State"
-    Say 'Selected changes take effect after confirmation. Follow the image README.'
+    Say 'Press a key to select. Follow the image README.'
     Say "Domain controller: $script:IsDC | Domain joined: $($computer.PartOfDomain)"
     if ($computer.PartOfDomain) { Warn 'Domain Group Policy may override local settings. This helper does not edit domain GPOs.' }
     while ($true) {
-        Say ''
-        Say '1 System inventory  2 Extra hardening  3 Review users  4 Password/lockout policy'
-        Say '5 Firewall  6 RDP  7 SMB  8 Security options  9 Audit logging'
-        Say 'D Defender  S Services  F File search  U Update guidance'
-        Say 'B Snapshot information  Q Quit'
+        Show-MainMenu
         try {
-            switch (Read-Key 'Choice: ') {
+            switch (Read-Key 'Select: ') {
                 '1' { Show-Audit }
                 '2' { Show-ExtraHardening }
                 '3' { Show-UsersMenu }
@@ -545,16 +568,17 @@ function Protect-RecoveryAdmin($Target) {
 }
 
 function Show-LocalUserDetails($User) {
-    Say ("`n===== {0}\{1} =====" -f $env:COMPUTERNAME, $User.Name)
-    Say ("SID: {0} | Enabled: {1} | Password last set: {2} | Password expires: {3}" -f $User.SID.Value, $User.Enabled, $User.PasswordLastSet, $User.PasswordExpires)
-    Say ('Direct local groups: ' + ((@(Get-DirectLocalGroups $User | Select-Object -ExpandProperty Name)) -join ', '))
-    if (Test-ProtectedLocalUser $User) { Say 'Protected account. Review any required changes manually.' }
+    $groups = @(Get-DirectLocalGroups $User | Select-Object -ExpandProperty Name)
+    $groupLabel = if ($groups.Count) { $groups -join ', ' } else { 'None' }
+    $status = if ($User.Enabled) { 'Enabled' } else { 'Disabled' }
+    Say ("`nAccount: {0}\{1} ({2})" -f $env:COMPUTERNAME, $User.Name, $status)
+    Say "Direct groups: $groupLabel"
+    if (Test-ProtectedLocalUser $User) { Say 'Protected account' }
 }
 
 function Show-UsersMenu {
     if ($script:IsDC) { Show-DomainUsers; return }
-    Say 'Compare each account with the README. Keep records a reviewed account. Skip lets you revisit it later.'
-    Say 'Removing an account keeps the profile files. Recreating the same name will give it a different SID.'
+    Say 'Review users against the README. Keep records your decision.'
     $users = @(Get-LocalUser | Sort-Object Name)
     if (-not $users.Count) { Say 'No local accounts found.'; return }
     foreach ($user in $users) {
@@ -562,7 +586,14 @@ function Show-UsersMenu {
         catch { Warn "Could not review $($user.Name): $($_.Exception.Message)"; continue }
         $nextUser = $false
         while (-not $nextUser) {
-            $action = Read-Key '[K]eep [E]levate [L]ower [R]emove [P]assword [S]kip [Q]back: '
+            Say '  K Keep     S Skip      V Details'
+            Say '  E Elevate  L Lower     R Remove'
+            Say '  P Password             Q Back'
+            $action = Read-Key 'Action: '
+            if ($action -eq 'V') {
+                $user | Select-Object SID,PasswordLastSet,PasswordExpires | Format-List | Out-Host
+                continue
+            }
             if ($action -eq 'Q') { return }
             if ($action -eq 'K') { Write-Log "REVIEW kept account $($user.Name) ($($user.SID.Value))"; break }
             if ($action -eq 'S') { break }
@@ -662,7 +693,10 @@ function Show-RdpMenu {
         Say "Configured RDP policy values: deny=$managedDeny; require NLA=$managedNla."
     }
     Say 'Group Policy can override local settings. No service restarts or reboots are performed.'
-    $choice = Read-Key '[N] Require NLA  [E] Enable RDP with NLA  [D] Disable RDP  [B] Back'
+    Say ''
+    Say '  N  Require NLA                   E  Enable Remote Desktop with NLA'
+    Say '  D  Disable Remote Desktop        B  Back'
+    $choice = Read-Key 'Select: '
     if ($choice -notin @('N', 'E', 'D')) { return }
     if (($choice -in @('E','D') -and $null -ne $managedDeny) -or ($choice -in @('N','E') -and $null -ne $managedNla)) {
         Warn 'A Group Policy configures the requested option. Edit the governing policy instead; no local changes made.'
@@ -700,7 +734,10 @@ function Show-SmbMenu {
     $config | Select-Object EnableSMB1Protocol, EnableSMB2Protocol, EnableSecuritySignature, RequireSecuritySignature, EncryptData | Format-List | Out-Host
     Get-SmbShare -ErrorAction Stop | Select-Object Name, Path, Description | Format-Table -AutoSize | Out-Host
     Say 'Keep required file shares. Signing and protocol changes can break incompatible clients or interrupt their sessions.'
-    $choice = Read-Key '[S] Require SMB server signing  [1] Disable SMB1 server protocol  [B] Back'
+    Say ''
+    Say '  S  Require SMB server signing    1  Disable SMB1 server protocol'
+    Say '  B  Back'
+    $choice = Read-Key 'Select: '
     if ($choice -eq 'S') {
         if (-not (Confirm 'Does the README permit requiring SMB signing, and do required clients support it?')) { return }
         Invoke-Change 'Require SMB server signing' {

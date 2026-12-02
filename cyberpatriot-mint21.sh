@@ -186,15 +186,27 @@ remove_user() {
 }
 
 show_user() {
+    local u=$1 uid=$2 status groups
+    status=$(passwd -S -- "$u" | awk '{print $2}')
+    case $status in
+        P) status='Set';;
+        L) status='Locked';;
+        NP) status='No password';;
+        *) status='Unknown';;
+    esac
+    groups=$(id -nG -- "$u") || groups='Unavailable'
+    say ''
+    say "Account: $u (UID $uid)"
+    say "Groups: $groups"
+    say "Password: $status"
+    if protected_user "$u"; then say 'Protected account'; fi
+}
+
+show_user_details() {
     local u=$1
-    say ""; say "===== $u ====="
-    id -- "$u"
-    awk -F: -v u="$u" '$1==u {printf "Home: %s  Shell: %s\n",$6,$7}' /etc/passwd
-    passwd -S -- "$u"
+    awk -F: -v u="$u" '$1==u {printf "Home: %s\nShell: %s\n",$6,$7}' /etc/passwd
     chage -l -- "$u"
     sudo_review "$u"
-    protected_user "$u" && say 'Protected account. Lowering and removal are unavailable.'
-    return 0
 }
 
 protect_recovery_admin() {
@@ -226,18 +238,20 @@ users_menu() {
     local -a users=()
     mapfile -t users < <(human_users)
     if (( ! ${#users[@]} )); then say 'No regular local accounts found.'; return; fi
-    say 'Compare each account with the README. Choose Keep to record a reviewed account, or Skip to revisit it later.'
-    say 'Lower removes these privileged supplementary groups when present:'
-    say "${PRIV_GROUPS[*]}"
+    say 'Review users against the README. Keep records your decision.'
     for u in "${users[@]}"; do
         eligible_user "$u" || continue
         uid=$(id -u -- "$u") || continue
-        show_user "$u"
+        show_user "$u" "$uid"
         while :; do
-            key '[K]eep [E]levate [L]ower [R]emove [P]assword [A]ging [S]kip [Q]back: ' || return
+            say '  K Keep     S Skip      V Details'
+            say '  E Elevate  L Lower     R Remove'
+            say '  P Password A Aging     Q Back'
+            key 'Action: ' || return
             case $KEY in
                 k) log "REVIEW kept account $u (UID $uid)"; break;;
                 s) break;;
+                v) show_user_details "$u";;
                 q) return;;
                 e)
                     confirm "Give $u sudo administrator access as allowed by the README?" || continue
@@ -245,6 +259,7 @@ users_menu() {
                     ;;
                 l)
                     if protected_user "$u"; then warn 'This account is protected.'; continue; fi
+                    say "Groups checked: ${PRIV_GROUPS[*]}"
                     confirm "Remove privileged group memberships from $u? This can cut access to required tools." || continue
                     protect_recovery_admin "$u" && lower_user "$u" && break
                     ;;
@@ -414,8 +429,11 @@ services_menu() {
 packages_menu() {
     local package
     command -v apt-get >/dev/null || return
-    say '[U]pdate package indexes  [G]upgrade installed packages  [I]nstall selected security tool  [B]ack'
-    key 'Choice: ' || return
+    say ''
+    say 'Updates & packages'
+    say '  U  Refresh package list          G  Upgrade installed packages'
+    say '  I  Install a security tool       B  Back'
+    key 'Select: ' || return
     case $KEY in
         u)
             confirm 'Refresh package indexes from the currently configured repositories?' && run apt-get update
@@ -507,13 +525,17 @@ persistent_journal() {
 }
 
 extra_hardening_menu() {
-    say 'Y limits debugger attachment to unrelated processes and may affect development tools.'
-    say 'I makes the kernel ignore broadcast ICMP echo requests.'
-    say 'T restricts opening files owned by other users in shared directories such as /tmp.'
-    say 'J retains system logs across reboots. F records blocked traffic through UFW.'
-    key '[Y] Debugger restrictions  [I] Broadcast ping protection  [T] Shared temp file protection  [J] Persistent journal  [F] Firewall logging  [B] Back: ' || return
+    say ''
+    say 'Extra hardening'
+    say '  Y  Debugger restrictions         J  Keep logs across restarts'
+    say '  I  Block broadcast ping          F  Firewall logging'
+    say '  T  Protect shared temp files     B  Back'
+    key 'Select: ' || return
     case $KEY in
-        y) harden_kernel_setting kernel.yama.ptrace_scope 1 /etc/sysctl.d/90-cyberpatriot-ptrace.conf;;
+        y)
+            say 'This limits debugger attachment and may affect development tools.'
+            harden_kernel_setting kernel.yama.ptrace_scope 1 /etc/sysctl.d/90-cyberpatriot-ptrace.conf
+            ;;
         i) harden_kernel_setting net.ipv4.icmp_echo_ignore_broadcasts 1 /etc/sysctl.d/90-cyberpatriot-icmp.conf;;
         t)
             say 'Applications sharing files through public directories may be affected.'
@@ -602,6 +624,27 @@ mint_supported() {
     grep -Eq '^UBUNTU_CODENAME="?jammy"?$' "$release_file"
 }
 
+show_main_menu() {
+    cat <<'MENU'
+
+CyberPatriot | Linux Mint 21
+
+  Review
+    3  Users                         1  System inventory
+    F  Find files
+
+  Hardening
+    2  Extra hardening               4  Password policy
+    5  SSH                           6  Firewall
+    7  Services                      8  Updates & packages
+    9  File permissions              D  Desktop login
+    K  Kernel settings               J  Logging & AppArmor
+
+    B  Backups                       Q  Quit
+
+MENU
+}
+
 main() {
     local arg
     for arg in "$@"; do
@@ -659,14 +702,10 @@ main() {
     log 'Session started' || return 1
     trap 'printf "\nStopped. Backups and logs: %s\n" "$STATE"; exit 130' INT TERM
     say "Linux Mint 21.x helper | backups and reports: $STATE"
-    say 'Selected changes take effect after confirmation. Follow the image README.'
+    say 'Press a key to select. Follow the image README.'
     while :; do
-        say ''
-        say '1 System inventory   2 Extra hardening   3 Review users   4 Password policy'
-        say '5 SSH       6 Firewall             7 Services          8 Packages/updates'
-        say '9 File permissions   K Kernel settings   F File search   J Logging/AppArmor'
-        say 'D Desktop login (LightDM)   B Backup info   Q Quit'
-        key 'Choice: ' || break
+        show_main_menu
+        key 'Select: ' || break
         case $KEY in
             1) audit_menu;;
             2) extra_hardening_menu;;
@@ -879,10 +918,13 @@ password_age_user() {
 }
 
 password_menu() {
-    local choice minimum maximum warning length candidate target override
-    say 'Password settings: [F] Future-account aging  [Q] Password quality  [B] Back'
-    prompt choice 'Choose F/Q/B [B]: ' B || return
-    case "${choice,,}" in
+    local minimum maximum warning length candidate target override
+    say ''
+    say 'Password policy'
+    say '  F  Aging for new accounts        Q  Password quality'
+    say '  B  Back'
+    key 'Select: ' || return
+    case $KEY in
         f)
             target=/etc/login.defs
             [[ -f "$target" && ! -L "$target" ]] || {
