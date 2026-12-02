@@ -246,7 +246,8 @@ users_menu() {
         while :; do
             say '  K Keep     S Skip      V Details'
             say '  E Elevate  L Lower     R Remove'
-            say '  P Password A Aging     Q Back'
+            say '  P Password A Aging     D Disable login'
+            say '  Q Back'
             key 'Action: ' || return
             case $KEY in
                 k) log "REVIEW kept account $u (UID $uid)"; break;;
@@ -268,6 +269,7 @@ users_menu() {
                     confirm "Delete local account $u (UID $uid) and retain its home? Confirm the README and account dependencies." || continue
                     protect_recovery_admin "$u" && remove_user "$u" && break
                     ;;
+                d) disable_local_login "$u" && break;;
                 a) password_age_user "$u" && break;;
                 p)
                     confirm "Change the password for $u? Check services and scheduled jobs that use it." || continue
@@ -403,9 +405,10 @@ services_menu() {
     }
     say 'Use the README: SSH, web, file sharing, databases and scoring services may be required.'
     systemctl --no-pager --type=service --state=running
-    say 'Enter one exact unit, such as apache2.service or vsftpd.service. No packages are removed.'
-    prompt unit 'Unit (blank cancels): ' || return
+    say 'Enter ftp to review common FTP services, or enter one exact unit, such as apache2.service or vsftpd.service. No packages are removed.'
+    prompt unit 'Unit name, or ftp to review FTP units (blank goes back): ' || return
     [[ -n $unit ]] || return
+    if [[ $unit == ftp ]]; then ftp_review; return; fi
     [[ $unit =~ ^[a-zA-Z0-9_@.:-]+\.(service|socket)$ && $unit != -* ]] || {
         warn 'Invalid unit name.'
         return 1
@@ -432,6 +435,7 @@ packages_menu() {
     say ''
     say 'Updates & packages'
     say '  U  Refresh package list          G  Upgrade installed packages'
+    say '  T  Check browser, SSH & sudo      R  Review unwanted software'
     say '  I  Install a security tool       B  Back'
     key 'Select: ' || return
     case $KEY in
@@ -445,6 +449,8 @@ packages_menu() {
             backup /etc/apt || return 1
             run apt-get --no-remove upgrade
             ;;
+        t) review_package_change upgrade;;
+        r) review_package_change remove;;
         i)
             say 'Allowed choices: ufw, libpam-pwquality, auditd, apparmor, apparmor-utils, unattended-upgrades, lynis'
             prompt package 'One package (blank cancels): ' || return
@@ -460,6 +466,150 @@ packages_menu() {
             ;;
         *) return;;
     esac
+}
+
+disable_local_login() {
+    local user=$1 uid
+    if protected_user "$user"; then warn 'This account is protected.'; return 1; fi
+    confirm "Disable login for $user by locking its password and expiring the account? Check service dependencies." || return 1
+    protect_recovery_admin "$user" && account_backup || return 1
+    uid=$(id -u -- "$user") || return 1
+    if pgrep -u "$uid" >/dev/null || pgrep -U "$uid" >/dev/null; then
+        warn 'This account has running processes. Sign it out normally before changing access.'
+        return 1
+    fi
+    run usermod --lock --expiredate 1970-01-02 -- "$user" || return 1
+    if ! awk -F: -v name="$user" '$1==name && $2 ~ /^!/ && $8==1 {found=1} END {exit !found}' /etc/shadow; then
+        warn 'Account lock and expiration could not both be verified.'
+        return 1
+    fi
+    say 'Password lock and account expiration verified. Review access outside the system login stack separately.'
+}
+
+review_package_change() {
+    local action=$1 package plan installed
+    local -a candidates=()
+    if [[ $action == upgrade ]]; then
+        candidates=(sudo openssh-server openssh-client chromium chromium-browser)
+    else
+        candidates=(ettercap-common ettercap-graphical ettercap-text-only freeciv freeciv-client-gtk freeciv-client-gtk3 freeciv-client-gtk3.22 freeciv-client-qt freeciv-client-sdl freeciv-client-sdl2 freeciv-server freeciv-data)
+    fi
+    say 'Installed APT packages in this category:'
+    local -a available=()
+    for package in "${candidates[@]}"; do
+        installed=$(dpkg-query -W -f='${db:Status-Status}' -- "$package" 2>/dev/null) || continue
+        if [[ $installed == installed ]]; then
+            available+=("$package")
+            say "  ${#available[@]}  $package"
+        fi
+    done
+    if (( ! ${#available[@]} )); then say 'None found in APT. Check Flatpak, Snap, and portable apps separately.'; return; fi
+    local selection
+    prompt selection 'Package number (blank goes back): ' || return
+    [[ $selection =~ ^[1-9][0-9]?$ ]] && (( selection <= ${#available[@]} )) || return
+    package=${available[selection-1]}
+    if [[ $action == upgrade ]]; then
+        apt-cache policy "$package" || return 1
+        apt-get --simulate --no-remove --only-upgrade install "$package" || return 1
+        confirm "Apply the APT upgrade for $package? Package updates can restart services." || return
+        run apt-get --no-remove --only-upgrade install "$package"
+    else
+        plan=$(apt-get --simulate --no-auto-remove remove "$package") || return 1
+        say "$plan"
+        if ! awk -v package="$package" '
+            $1=="Inst" || $1=="Conf" {bad=1}
+            $1=="Remv" {name=$2; sub(/:.*/, "", name); if(name!=package) bad=1; else selected=1}
+            END {exit (bad || !selected)}
+        ' <<< "$plan"; then
+            warn 'The plan affects another package or does not remove the selected package. Review it manually.'
+            return 1
+        fi
+        confirm "Remove $package only if the README prohibits it?" || return
+        # Keep APT's own transaction prompt even for a single-package removal.
+        run apt-get --no-auto-remove -o APT::Get::Assume-Yes=false remove "$package" || return 1
+        if [[ $(dpkg-query -W -f='${db:Status-Status}' -- "$package" 2>/dev/null) == installed ]]; then
+            warn "$package remains installed."
+            return 1
+        fi
+        say "Verified: $package is no longer installed."
+    fi
+}
+
+ftp_review() {
+    local unit sel
+    local -a units=()
+    command -v systemctl >/dev/null || return
+    say 'Installed FTP units:'
+    for unit in vsftpd.service proftpd.service pure-ftpd.service pure-ftpd-mysql.service inetutils-ftpd.service vsftpd.socket proftpd.socket; do
+        [[ $(systemctl show -p LoadState --value "$unit" 2>/dev/null) == loaded ]] || continue
+        units+=("$unit")
+        printf '  %s  %s (%s)\n' "${#units[@]}" "$unit" "$(systemctl is-active "$unit" 2>/dev/null)"
+    done
+    if (( ! ${#units[@]} )); then say 'No known FTP units found. Check listeners for manually installed FTP servers.'; return; fi
+    prompt sel 'FTP unit number (blank goes back): ' || return
+    [[ $sel =~ ^[1-9]$ ]] && (( sel <= ${#units[@]} )) || return
+    unit=${units[sel-1]}
+    systemctl --no-pager status "$unit"
+    if confirm "Stop and disable $unit? Check that FTP is not required by the README."; then
+        { systemctl is-enabled "$unit"; systemctl is-active "$unit"; :; } > "$STATE/service-$unit.before" || return 1
+        run systemctl disable --now "$unit" || return 1
+        local state
+        state=$(systemctl is-enabled "$unit" 2>/dev/null)
+        if systemctl is-active --quiet "$unit" || [[ $state != disabled && $state != masked ]]; then
+            warn 'Check dependent sockets or units. FTP was not verified inactive and disabled.'
+            return 1
+        fi
+        say "$unit is inactive and $state."
+    fi
+}
+
+quarantine_mp3() {
+    local target
+    command -v python3 >/dev/null || { warn 'Python 3 is unavailable.'; return 1; }
+    say 'Use only for an MP3 the README prohibits. Finish any forensic questions first.'
+    prompt target 'Exact MP3 path under /home (blank goes back): ' || return
+    [[ $target == /home/* && ${target,,} == *.mp3 ]] || return
+    printf 'Quarantine: %q\n' "$target"
+    confirm 'Move this file to the private session folder?' || return
+    run python3 - "$target" "$STATE" <<'PYTHON'
+import json
+import os
+from pathlib import PurePosixPath
+import stat
+import sys
+import tempfile
+
+raw, state = sys.argv[1:]
+path = PurePosixPath(raw)
+if path.parts[:2] != ("/", "home") or ".." in path.parts or path.suffix.lower() != ".mp3":
+    raise SystemExit("Expected an exact MP3 path under /home.")
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+source = os.open("/", flags)
+try:
+    for part in path.parts[1:-1]:
+        next_fd = os.open(part, flags, dir_fd=source)
+        os.close(source)
+        source = next_fd
+    info = os.stat(path.name, dir_fd=source, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise SystemExit("Only regular files with one link can be quarantined.")
+    if info.st_dev != os.stat(state).st_dev:
+        raise SystemExit("Different filesystems. Move the file manually after checking the README.")
+    folder = tempfile.mkdtemp(prefix="quarantine-", dir=state)
+    dest = os.open(folder, flags)
+    try:
+        with open(os.path.join(folder, "origin.json"), "x", encoding="utf-8") as record:
+            json.dump({"original": raw, "saved_as": "file", "uid": info.st_uid, "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode)}, record)
+        os.rename(path.name, "file", src_dir_fd=source, dst_dir_fd=dest)
+        moved = os.stat("file", dir_fd=dest, follow_symlinks=False)
+        if (moved.st_dev, moved.st_ino) != (info.st_dev, info.st_ino):
+            raise SystemExit("File changed during the move. Inspect the quarantine folder and original directory.")
+        print("Quarantined in " + folder)
+    finally:
+        os.close(dest)
+finally:
+    os.close(source)
+PYTHON
 }
 
 install_hardening_dropin() {
@@ -577,7 +727,11 @@ sysctl_menu() {
 
 file_audit_menu() {
     local target report
-    say 'Report-only scan. Finish forensic questions before deleting anything. The script does not delete files.'
+    say 'File review'
+    say '  S  Search files                    M  Quarantine a prohibited MP3'
+    say '  B  Back'
+    key 'Select: ' || return
+    case $KEY in m) quarantine_mp3; return;; s) ;; *) return;; esac
     say 'Scans stay on one filesystem; scan separate mounts individually if needed.'
     prompt target 'Absolute directory to inspect [/home]: ' /home || return
     [[ $target == /* && -d $target ]] || {

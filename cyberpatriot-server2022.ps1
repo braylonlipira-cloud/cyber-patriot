@@ -230,12 +230,199 @@ function Show-AuditPolicy {
         Warn 'Domain policy can overwrite local auditing. Review the effective output and GPO.'
     }
 }
+function Show-IisReview {
+    if (-not (Get-Module -ListAvailable WebAdministration)) {
+        Warn 'The IIS administration module is unavailable.'
+        return
+    }
+    Import-Module WebAdministration -ErrorAction Stop
+    $sites = @(Get-Website | Sort-Object Name)
+    if (-not $sites.Count) { Say 'No IIS sites found.'; return }
+    for ($i = 0; $i -lt $sites.Count; $i++) {
+        Say ('  {0}  {1} [{2}]' -f ($i+1), $sites[$i].Name, $sites[$i].State)
+    }
+    $number = Read-Text 'Site number (blank goes back)'
+    if (-not $number) { return }
+    $index = 0
+    if (-not [int]::TryParse($number, [ref]$index) -or $index -lt 1 -or $index -gt $sites.Count) { return }
+    $site = $sites[$index-1]
+    $psPath = 'MACHINE/WEBROOT/APPHOST'
+    $filter = 'system.webServer/directoryBrowse'
+    $previous = Get-WebConfigurationProperty -PSPath $psPath -Location $site.Name -Filter $filter -Name enabled
+    Say ("Directory browsing at the site root: {0}" -f $previous.Value)
+    if (-not $previous.Value) { return }
+    if (-not (Confirm "Disable directory browsing for IIS site '$($site.Name)'? Check whether any required workflow uses it.")) { return }
+    Invoke-Change "Disable IIS directory browsing for $($site.Name)" {
+        Save-Data 'iis-directory-browse-before' ([pscustomobject]@{Site=$site.Name; Enabled=$previous.Value})
+        $backup = 'CyberPatriot-' + [guid]::NewGuid().ToString('N')
+        Invoke-Native "$env:SystemRoot\System32\inetsrv\appcmd.exe" @('add','backup',$backup)
+        Write-Log "Created IIS configuration backup $backup"
+        Set-WebConfigurationProperty -PSPath $psPath -Location $site.Name -Filter $filter -Name enabled -Value $false
+        if ((Get-WebConfigurationProperty -PSPath $psPath -Location $site.Name -Filter $filter -Name enabled).Value -ne $false) {
+            throw 'Could not verify directory browsing is disabled.'
+        }
+        Say 'Site root verified. Check applications and nested paths for their own settings.'
+    }
+}
+
+function Show-ShareReview {
+    $shares = @(Get-SmbShare | Where-Object { -not $_.Special -and $_.Name -notin @('SYSVOL','NETLOGON') } | Sort-Object Name)
+    if (-not $shares.Count) { Say 'No custom SMB shares found.'; return }
+    $shares | Format-Table Name,ScopeName,Path -AutoSize | Out-Host
+    $name = Read-Text 'Exact share name (blank goes back)'
+    if (-not $name) { return }
+    $selected = @($shares | Where-Object Name -eq $name)
+    if ($selected.Count -ne 1) { throw 'Select one unambiguous custom share.' }
+    $share = $selected[0]
+    if ($share.ScopeName -ne '*' -and $share.ScopeName) { throw 'Review clustered or scoped shares with their management tools.' }
+    $acl = @(Get-SmbShareAccess -Name $share.Name)
+    $acl | Format-Table AccountName,AccessControlType,AccessRight -AutoSize | Out-Host
+    Say 'Share permissions and NTFS folder permissions both control access.'
+    if ($script:IsDC) { return }
+    Say '  G Grant access     R Revoke an allow entry     D Stop sharing     B Back'
+    $choice = Read-Key 'Select: '
+    if ($choice -eq 'D') {
+        if (-not (Confirm "Stop sharing '$($share.Name)'? This removes network access and keeps the folder.")) { return }
+        Invoke-Change "Stop sharing $($share.Name)" {
+            $current = Get-SmbShare -Name $share.Name
+            if ($current.Path -ne $share.Path -or $current.Special) { throw 'Share changed during review.' }
+            $root = $share.Path.TrimEnd('\') + '\'
+            if (@(Get-SmbOpenFile | Where-Object {
+                $_.Path -eq $share.Path -or ($_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase))
+            }).Count) { throw 'Open network files found under this folder. Close them normally and retry.' }
+            Save-Data 'share-before' ([pscustomobject]@{Share=$current; Access=@(Get-SmbShareAccess -Name $share.Name)})
+            Remove-SmbShare -Name $share.Name -Confirm:$false
+            if (@(Get-SmbShare | Where-Object Name -eq $share.Name).Count) { throw 'The share is still present.' }
+        }
+    } elseif ($choice -in @('G','R')) {
+        $trustee = Read-Text 'Exact user or group (blank goes back)'
+        if (-not $trustee) { return }
+        $identity = New-Object System.Security.Principal.NTAccount($trustee)
+        $sid = $identity.Translate([Security.Principal.SecurityIdentifier])
+        $trustee = $sid.Translate([Security.Principal.NTAccount]).Value
+        $access = 'Read'
+        if ($choice -eq 'G') {
+            if ($sid.Value -in @('S-1-1-0','S-1-5-7','S-1-5-11','S-1-5-32-546')) { throw 'Choose a specific authorized user or group.' }
+            if (@($acl | Where-Object AccountName -eq $trustee).Count) { throw 'An entry already exists for that identity. Review it before replacing it.' }
+            $access = Read-Text 'Permission (Read, Change, Full)' 'Read'
+            if ($access -notin @('Read','Change','Full')) { throw 'Choose Read, Change, or Full.' }
+            $description = "Grant $access share access to $trustee on $($share.Name)"
+        } else {
+            if (-not @($acl | Where-Object { $_.AccountName -eq $trustee -and $_.AccessControlType -eq 'Allow' }).Count) {
+                throw 'No direct share allow entry exists for that identity.'
+            }
+            $description = "Revoke direct share allow access for $trustee on $($share.Name)"
+        }
+        if (-not (Confirm "$description? Check the README and required users first.")) { return }
+        Invoke-Change $description {
+            $current = Get-SmbShare -Name $share.Name
+            if ($current.Path -ne $share.Path -or $current.Special) { throw 'Share changed during review.' }
+            Save-Data 'share-access-before' @(Get-SmbShareAccess -Name $share.Name)
+            if ($choice -eq 'G') {
+                Grant-SmbShareAccess -Name $share.Name -AccountName $trustee -AccessRight $access -Confirm:$false | Out-Null
+            } else {
+                Revoke-SmbShareAccess -Name $share.Name -AccountName $trustee -Confirm:$false | Out-Null
+            }
+            $after = @(Get-SmbShareAccess -Name $share.Name)
+            $after | Format-Table AccountName,AccessControlType,AccessRight -AutoSize | Out-Host
+            $entries = @($after | Where-Object { $_.AccountName -eq $trustee -and $_.AccessControlType -eq 'Allow' })
+            if (($choice -eq 'R' -and $entries.Count) -or ($choice -eq 'G' -and $access -notin $entries.AccessRight)) {
+                throw 'The requested share entry did not verify.'
+            }
+        }
+    }
+}
+
+function Get-NetworkLogonAssignments([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'User rights export missing.' }
+    $lines = @(Get-Content -LiteralPath $Path | Where-Object { $_ -match '^\s*SeNetworkLogonRight\s*=' })
+    if ($lines.Count -ne 1) { throw 'Could not determine the current list of network logon assignments.' }
+    $lines[0].Split('=',2)[1].Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+}
+
+function Show-NetworkLogonReview {
+    if ($script:IsDC) { Warn 'Review network logon rights through the domain controller policy.'; return }
+    $token = [guid]::NewGuid().ToString('N')
+    $before = Join-Path $script:State "network-right-before-$token.inf"
+    Invoke-Native 'secedit.exe' @('/export','/cfg',$before,'/areas','USER_RIGHTS','/quiet')
+    $previous = @(Get-NetworkLogonAssignments $before)
+    Say ('Network logon assignments: ' + ($previous -join ', '))
+    $everyone = 'S-1-1-0'
+    $names = @($everyone, "*$everyone", ([Security.Principal.SecurityIdentifier]::new($everyone).Translate([Security.Principal.NTAccount]).Value))
+    $keep = @($previous | Where-Object { $_ -notin $names })
+    if ($keep.Count -eq $previous.Count) { Say 'Everyone has no direct assignment.'; return }
+    if (-not $keep.Count) { throw 'No other assignment remains. Set the intended users or groups manually first.' }
+    Warn 'Changing this right can block SMB and other remote access. Group Policy may override local settings.'
+    if (-not (Confirm 'Remove only Everyone from Access this computer from the network? Verify required users and console access first.')) { return }
+    Invoke-Change 'Remove Everyone from the local network logon right' {
+        $fresh = Join-Path $script:State "network-right-recheck-$token.inf"
+        Invoke-Native 'secedit.exe' @('/export','/cfg',$fresh,'/areas','USER_RIGHTS','/quiet')
+        if (($previous -join ',') -ne (@(Get-NetworkLogonAssignments $fresh) -join ',')) { throw 'Network logon assignments changed during review.' }
+        $request = Join-Path $script:State "network-right-request-$token.inf"
+        @('[Unicode]','Unicode=yes','[Version]','signature="$CHICAGO$"','Revision=1','[Privilege Rights]',
+            ('SeNetworkLogonRight = ' + ($keep -join ','))) | Set-Content -LiteralPath $request -Encoding Unicode
+        Invoke-Native 'secedit.exe' @('/validate',$request)
+        Invoke-Native 'secedit.exe' @('/configure','/db',(Join-Path $script:State "network-right-$token.sdb"),'/cfg',$request,'/areas','USER_RIGHTS','/quiet')
+        $after = Join-Path $script:State "network-right-after-$token.inf"
+        Invoke-Native 'secedit.exe' @('/export','/cfg',$after,'/areas','USER_RIGHTS','/quiet')
+        $current = @(Get-NetworkLogonAssignments $after)
+        if (Compare-Object -ReferenceObject $keep -DifferenceObject $current) { throw 'The expected network logon assignments did not verify.' }
+        Say 'Local assignments verified. Test required shares and remote access.'
+    }
+}
+
+function Show-ApplicationReview {
+    Say 'Relevant registered apps. Portable copies may be absent.'
+    Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -match 'Notepad\+\+|WinSCP|Hashcat|HTTP File Server|^HFS\b|Space Cadet|TeamViewer' } |
+        Format-Table DisplayName,DisplayVersion,Publisher -AutoSize | Out-Host
+    Say 'Use Settings > Apps to uninstall a confirmed prohibited app. Review portable files separately.'
+    Say 'Use Windows Update or sconfig for OS updates.'
+    if (-not (Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+        Say 'WinGet is unavailable. Use the approved vendor installer or update method for Notepad++ and WinSCP.'
+        return
+    }
+    Say '  N Update Notepad++    W Update WinSCP    T Uninstall TeamViewer    B Back'
+    $choice = Read-Key 'Select: '
+    if ($choice -eq 'T') {
+        Invoke-Native 'winget.exe' @('list','--id','TeamViewer.TeamViewer','--exact','--source','winget')
+        if (Confirm 'Uninstall this exact TeamViewer package only if the README prohibits it?') {
+            Invoke-Change 'Uninstall the selected TeamViewer package' {
+                Invoke-Native 'winget.exe' @('uninstall','--id','TeamViewer.TeamViewer','--exact','--source','winget','--interactive')
+            }
+        }
+        return
+    }
+    $id = switch ($choice) { 'N' { 'Notepad++.Notepad++' }; 'W' { 'WinSCP.WinSCP' }; default { return } }
+    if (-not $id -or -not (Confirm "Use WinGet to update the installed app $id? Review the source and save open work first.")) { return }
+    Invoke-Change "Update $id through WinGet" {
+        Invoke-Native 'winget.exe' @('upgrade','--id',$id,'--exact','--source','winget','--interactive')
+    }
+}
+
+function Remove-DefenderExeExclusion {
+    $preferences = Get-MpPreference
+    $target = @($preferences.ExclusionExtension | Where-Object { $_ -in @('exe','.exe') })
+    if (-not $target.Count) { Say 'No exact EXE extension exclusion found.'; return }
+    if (-not (Confirm 'Remove the Defender EXE extension exclusion? Confirm the README allows it.')) { return }
+    Invoke-Change 'Remove exact Defender EXE extension exclusion' {
+        Save-Data 'defender-exclusions-before' $preferences
+        Remove-MpPreference -ExclusionExtension $target
+        if (@((Get-MpPreference).ExclusionExtension | Where-Object { $_ -in @('exe','.exe') }).Count) {
+            throw 'The EXE exclusion remains. Check managed policy or tamper protection.'
+        }
+        Say 'Verified that the exact EXE exclusion was removed.'
+    }
+}
+
 function Show-Defender {
     if (-not (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue)) { Warn 'Defender cmdlets unavailable; review installed antivirus manually.'; return }
     $status = Get-MpComputerStatus
     $status | Select-Object AMRunningMode,AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureLastUpdated,IsTamperProtected | Format-List | Out-Host
     Get-MpPreference | Select-Object DisableRealtimeMonitoring,ExclusionPath,ExclusionProcess,ExclusionExtension | Format-List | Out-Host
     if ($status.AMRunningMode -ne 'Normal') { Warn 'Defender is not in normal active mode. Review third-party antivirus and managed policy before changing it.'; return }
+    Remove-DefenderExeExclusion
     if (Confirm 'Enable Defender real-time monitoring?') {
         Invoke-Change 'Enable Defender real-time monitoring' {
             Save-Data 'defender-before' (Get-MpPreference)
@@ -267,25 +454,61 @@ function Show-ServiceMenu {
     }
 }
 function Show-FileSearch {
-    Say 'Report only: search for media and archives. File type alone does not prove prohibited content.'
-    $path = Read-Text 'Directory to inspect [C:\Users]' 'C:\Users'
+    Say ''
+    Say 'File review'
+    Say '  F  Media, archives & filename clues    W  Web scripts in an IIS folder'
+    Say '  D  Defender scan of a file or folder    B  Back'
+    $choice = Read-Key 'Select: '
+    if ($choice -notin @('F','W','D')) { return }
+    $default = if ($choice -eq 'W') { Join-Path $env:SystemDrive 'inetpub\wwwroot' } else { Join-Path $env:SystemDrive 'Users' }
+    if ($choice -eq 'D') {
+        if (-not (Get-Command Start-MpScan -ErrorAction SilentlyContinue)) { Warn 'Defender scanning is unavailable.'; return }
+        $target = Read-Text 'Exact file or folder to scan (blank goes back)'
+        if (-not $target) { return }
+        $item = Get-Item -LiteralPath $target -Force
+        if ($item.PSProvider.Name -ne 'FileSystem' -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Choose an ordinary file or folder for the scan.'
+        }
+        if (Confirm "Scan $($item.FullName) with Defender? It can quarantine detections. Finish forensics first.") {
+            Invoke-Change "Scan $($item.FullName) with Defender" {
+                Start-MpScan -ScanType CustomScan -ScanPath $item.FullName
+            }
+        }
+        return
+    }
+    if ($choice -eq 'W') { Say 'Use the physical root of the relevant IIS site or application.' }
+    $path = Read-Text "Directory to inspect [$default]" $default
     if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw 'Directory does not exist.' }
-    $extensions = @('.mp3','.mp4','.avi','.mkv','.wav','.flac','.torrent','.zip','.7z')
+    $extensions = if ($choice -eq 'W') { @('.aspx','.ashx','.asmx','.asp','.php','.cgi') } else {
+        @('.mp3','.mp4','.avi','.mkv','.wav','.flac','.torrent','.zip','.7z','.rar')
+    }
     $errors = @()
     $files = @(Get-ChildItem -LiteralPath $path -File -Recurse -ErrorAction SilentlyContinue -ErrorVariable +errors |
-        Where-Object { $extensions -contains $_.Extension.ToLowerInvariant() } | Select-Object FullName,Length,LastWriteTime)
+        Where-Object {
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and (
+                $_.Extension -in $extensions -or ($choice -eq 'F' -and (
+                    ($_.Extension -eq '.txt' -and $_.BaseName -match 'pass(?:word|wd|phrase)|credential|secret') -or
+                    $_.BaseName -match 'sharphound|hashcat|teamviewer|^hfs$'
+                ))
+            )
+        } | Select-Object FullName,Length,LastWriteTime)
     $file = Join-Path $script:State "file-report-$([guid]::NewGuid().ToString('N')).csv"
     $files | Export-Csv -LiteralPath $file -NoTypeInformation -Encoding UTF8
-    $files | Format-Table -AutoSize | Out-Host
-    Say "Report: $file | Inaccessible paths/errors: $($errors.Count). No files deleted."
+    $files | Select-Object -First 15 | Format-Table -AutoSize | Out-Host
+    Say "Matches: $($files.Count) | Read errors: $($errors.Count) | Full report: $file"
+    Say 'Review these leads against the README. The report lists names and metadata only.'
 }
+
 function Show-ExtraHardening {
     Say ''
     Say 'Extra hardening'
     Say '  L  Disable LLMNR                 S  Require SMB client signing'
     Say '  P  PowerShell logging            F  Firewall logging'
+    Say '  I  IIS directory browsing        N  Network logon rights'
     Say '  B  Back'
     switch (Read-Key 'Select: ') {
+        'I' { Show-IisReview }
+        'N' { Show-NetworkLogonReview }
         'L' {
             if (Confirm 'Disable LLMNR on this machine after checking required DNS names?') {
                 Invoke-Change 'Disable LLMNR' {
@@ -349,7 +572,7 @@ CyberPatriot | Windows Server 2022
     5  Firewall                      6  Remote Desktop
     7  File sharing (SMB)            8  Security options
     9  Audit logging                 D  Defender
-    S  Services                      U  Windows Update
+    S  Services                      U  App & OS updates
 
     B  Backups                       Q  Quit
 
@@ -390,11 +613,7 @@ function Start-Helper {
                 'D' { Show-Defender }
                 'S' { Show-ServiceMenu }
                 'F' { Show-FileSearch }
-                'U' {
-                    Say 'Use Settings > Update & Security > Windows Update, or sconfig on Server Core.'
-                    Say 'Review WSUS/domain policy and restart requirements. Get-WindowsUpdate is not a built-in cmdlet.'
-                    Say 'No updates, third-party modules, or automatic restarts are installed by this helper.'
-                }
+                'U' { Show-ApplicationReview }
                 'B' {
                     Say "Private files: $script:State"
                     Say 'Registry XML records original types/values; .wfw, .inf, CSV and account metadata cover selected actions.'
@@ -736,8 +955,9 @@ function Show-SmbMenu {
     Say 'Keep required file shares. Signing and protocol changes can break incompatible clients or interrupt their sessions.'
     Say ''
     Say '  S  Require SMB server signing    1  Disable SMB1 server protocol'
-    Say '  B  Back'
+    Say '  M  Review individual shares       B  Back'
     $choice = Read-Key 'Select: '
+    if ($choice -eq 'M') { Show-ShareReview; return }
     if ($choice -eq 'S') {
         if (-not (Confirm 'Does the README permit requiring SMB signing, and do required clients support it?')) { return }
         Invoke-Change 'Require SMB server signing' {
