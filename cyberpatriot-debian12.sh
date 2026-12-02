@@ -1,20 +1,17 @@
 #!/bin/bash
 # CyberPatriot Debian 12 helper. Original implementation, November 2026.
 # Run from the VM console: sudo bash cyberpatriot-debian12.sh
-# Preview is the default. Read the image README and finish forensics first.
+# Read the image README and finish forensic questions before making changes.
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 umask 077
 set -o pipefail
 
-DRY_RUN=1
 STATE=''
 OPERATOR=${SUDO_USER:-}
 RECOVERY=''
 UID_MIN=1000
-AUTH_USERS=()
-AUTH_ADMINS=()
 PRIV_GROUPS=(sudo admin wheel root docker lxd incus incus-admin disk shadow)
 
 say() { printf '%s\n' "$*"; }
@@ -40,7 +37,6 @@ log() {
 run() {
     local printable rc
     printf -v printable '%q ' "$@"
-    if (( DRY_RUN )); then say "PREVIEW: $printable"; return 0; fi
     log "RUN $printable" || { warn 'Cannot write log; stopped.'; return 1; }
     "$@"
     rc=$?
@@ -50,7 +46,6 @@ run() {
 }
 backup() {
     local p=$1 dest stage
-    (( DRY_RUN )) && return 0
     [[ $p == /* && $p != *'/../'* ]] || return 1
     dest=$STATE/backups$p
     [[ -e $dest || -L $dest || -e $dest.cp-absent ]] && return 0
@@ -102,36 +97,6 @@ sudo_review() {
         say 'Read the policy above. Other grants, aliases, polkit and existing sessions need review.'
     else warn 'sudo is not installed.'; fi
 }
-show_user() {
-    local u=$1 label='README list not entered'
-    if (( ${#AUTH_USERS[@]} )); then
-        label='NOT on your entered authorized-user list: review README'
-        in_list "$u" "${AUTH_USERS[@]}" && label='Authorized user'
-        in_list "$u" "${AUTH_ADMINS[@]}" && label='Authorized administrator'
-    fi
-    say ''; say "===== $u | $label ====="
-    id -- "$u"
-    awk -F: -v u="$u" '$1==u {printf "Home: %s  Shell: %s\n",$6,$7}' /etc/passwd
-    protected_user "$u" && say 'PROTECTED: lowering/removal disabled for this account.'
-    passwd -S -- "$u" 2>/dev/null
-    sudo_review "$u"
-}
-read_readme_users() {
-    local text u
-    say 'Enter ALL authorized regular users AND admins, space separated. Blank clears the list.'
-    prompt text 'Authorized users: ' || return
-    local -a users=() admins=()
-    read -r -a users <<< "$text"
-    for u in "${users[@]}"; do valid_name "$u" || { warn "Invalid name: $u"; return 1; }; done
-    prompt text 'Authorized admins (subset of that list): ' || return
-    read -r -a admins <<< "$text"
-    for u in "${admins[@]}"; do
-        in_list "$u" "${users[@]}" || { warn "Admin $u must also be in the authorized-user list."; return 1; }
-    done
-    AUTH_USERS=("${users[@]}"); AUTH_ADMINS=("${admins[@]}")
-    for u in "${AUTH_USERS[@]}"; do local_user "$u" || warn "Expected user missing locally: $u (review/add manually)."; done
-    say 'Lists label accounts and protect authorized users from removal. They do not trigger automatic changes.'
-}
 elevate_user() {
     local u=$1
     eligible_user "$u" || { warn 'Only local regular accounts can be changed here.'; return 1; }
@@ -140,7 +105,8 @@ elevate_user() {
         warn 'sudoers validation failed or visudo missing.'; return 1
     fi
     account_backup && run usermod -aG sudo -- "$u" || return 1
-    (( DRY_RUN )) || sudo_review "$u"
+    group_member "$u" sudo || { warn "Could not verify sudo membership for $u."; return 1; }
+    sudo_review "$u"
     say 'Adding sudo membership preserves other groups. A new login is needed for group changes.'
 }
 lower_user() {
@@ -154,7 +120,10 @@ lower_user() {
     account_backup || return 1
     for g in "${PRIV_GROUPS[@]}"; do
         if group_member "$u" "$g"; then
-            run gpasswd -d "$u" "$g" || failed=1
+            if ! run gpasswd -d "$u" "$g" || group_member "$u" "$g"; then
+                warn "Could not verify removal of $u from $g."
+                failed=1
+            fi
             changed=1
         fi
     done
@@ -166,7 +135,6 @@ lower_user() {
 remove_user() {
     local u=$1 uid hook
     protected_user "$u" && { warn 'Protected or system account; skipped.'; return 1; }
-    in_list "$u" "${AUTH_USERS[@]}" && { warn 'User is on your authorized list. Correct that list first if the README says otherwise.'; return 1; }
     uid=$(id -u -- "$u") || return 1
     if pgrep -u "$uid" >/dev/null || pgrep -U "$uid" >/dev/null; then
         warn 'This user has running processes. Review sessions/processes manually; no forced deletion.'; return 1
@@ -180,34 +148,90 @@ remove_user() {
         fi
     done
     account_backup || return 1
-    if (( ! DRY_RUN )); then
-        if command -v crontab >/dev/null; then crontab -l -u "$u" > "$STATE/cron-$u.txt" 2>&1; fi
-        awk -F: -v u="$u" '$1==u {print}' /etc/passwd > "$STATE/removed-$u.txt" || return 1
-    fi
+    if command -v crontab >/dev/null; then crontab -l -u "$u" > "$STATE/cron-$u.txt" 2>&1; fi
+    awk -F: -v u="$u" '$1==u {print}' /etc/passwd > "$STATE/removed-$u.txt" || return 1
     run userdel -- "$u" || return 1
+    if local_user "$u"; then warn "Account $u still exists."; return 1; fi
     say 'Account removal requested without -r or -f; home/mail files are retained.'
     warn "Review retained files, scheduled jobs and sudoers references for $u; avoid reusing UID $uid before reviewing ownership."
 }
+
+show_user() {
+    local u=$1
+    say ""; say "===== $u ====="
+    id -- "$u"
+    awk -F: -v u="$u" '$1==u {printf "Home: %s  Shell: %s\n",$6,$7}' /etc/passwd
+    passwd -S -- "$u"
+    chage -l -- "$u"
+    sudo_review "$u"
+    protected_user "$u" && say 'Protected account. Lowering and removal are unavailable.'
+    return 0
+}
+
+protect_recovery_admin() {
+    local target=$1 candidate
+    for candidate in "$RECOVERY" "$OPERATOR"; do
+        if [[ -n $candidate && $candidate != "$target" ]] &&
+            eligible_user "$candidate" && group_member "$candidate" sudo; then
+            if [[ $candidate == "$RECOVERY" ]] ||
+                confirm "Have you tested that $candidate can sign in at the console and run sudo?"; then
+                RECOVERY=$candidate
+                return 0
+            fi
+        fi
+    done
+    while IFS= read -r candidate; do
+        [[ $candidate != "$target" && $candidate != "$OPERATOR" ]] || continue
+        eligible_user "$candidate" && group_member "$candidate" sudo || continue
+        if confirm "Have you tested that $candidate can sign in at the console and run sudo?"; then
+            RECOVERY=$candidate
+            return 0
+        fi
+    done < <(human_users)
+    warn 'Verify a different administrator can sign in and run sudo before lowering or removing this account.'
+    return 1
+}
+
 users_menu() {
-    local u selected
-    say 'E=elevate; L=lower; R=remove (keeps home); P=password; S=skip; Q=back.'
-    say "Lower removes: ${PRIV_GROUPS[*]}."
-    say 'In APPLY mode each E/L/R key acts immediately, without Enter. Check the displayed name.'
-    key '[A]ll regular accounts, [O]ne username, [B]ack: ' || return
-    local -a selected_users=()
-    case $KEY in
-        a) mapfile -t selected_users < <(human_users);;
-        o) prompt selected 'Username: ' || return; eligible_user "$selected" || { warn 'Not a regular local account; use audit for system accounts.'; return; }; selected_users=("$selected");;
-        *) return;;
-    esac
-    for u in "${selected_users[@]}"; do
-        local_user "$u" || continue
+    local u uid
+    local -a users=()
+    mapfile -t users < <(human_users)
+    if (( ! ${#users[@]} )); then say 'No regular local accounts found.'; return; fi
+    say 'Compare each account with the README. Choose Keep to record a reviewed account, or Skip to revisit it later.'
+    say 'Lower removes these privileged supplementary groups when present:'
+    say "${PRIV_GROUPS[*]}"
+    for u in "${users[@]}"; do
+        eligible_user "$u" || continue
+        uid=$(id -u -- "$u") || continue
         show_user "$u"
-        key '[E]levate [L]ower [R]emove [P]assword [S]kip [Q]back: ' || return
-        case $KEY in
-            e) elevate_user "$u";; l) lower_user "$u";; r) remove_user "$u";;
-            p) eligible_user "$u" && account_backup && run passwd -- "$u";; q) return;; *) say 'Skipped.';;
-        esac
+        while :; do
+            key '[K]eep [E]levate [L]ower [R]emove [P]assword [A]ging [S]kip [Q]back: ' || return
+            case $KEY in
+                k) log "REVIEW kept account $u (UID $uid)"; break;;
+                s) break;;
+                q) return;;
+                e)
+                    confirm "Give $u sudo administrator access as allowed by the README?" || continue
+                    elevate_user "$u" && break
+                    ;;
+                l)
+                    if protected_user "$u"; then warn 'This account is protected.'; continue; fi
+                    confirm "Remove privileged group memberships from $u? This can cut access to required tools." || continue
+                    protect_recovery_admin "$u" && lower_user "$u" && break
+                    ;;
+                r)
+                    if protected_user "$u"; then warn 'This account is protected.'; continue; fi
+                    confirm "Delete local account $u (UID $uid) and retain its home? Confirm the README and account dependencies." || continue
+                    protect_recovery_admin "$u" && remove_user "$u" && break
+                    ;;
+                a) password_age_user "$u" && break;;
+                p)
+                    confirm "Change the password for $u? Check services and scheduled jobs that use it." || continue
+                    eligible_user "$u" && account_backup && run passwd -- "$u" && break
+                    ;;
+                *) say 'Choose one of the displayed keys.';;
+            esac
+        done
     done
 }
 
@@ -257,7 +281,7 @@ permissions_menu() {
     local f
     say 'Set Debian account database permissions: passwd/group root:root 644; shadow/gshadow root:shadow 640; sudoers root:root 440; sudoers.d root:root 755.'
     say 'Only these paths are changed, without recursively changing sudoers snippets or home directories.'
-    confirm 'Apply/preview these permissions?' || return
+    confirm 'Apply these permissions?' || return
     getent group shadow >/dev/null || { warn 'shadow group missing; stopped.'; return; }
     for f in /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/sudoers /etc/sudoers.d; do
         [[ -e $f ]] || continue
@@ -298,7 +322,7 @@ firewall_menu() {
     backup /etc/ufw && backup /etc/default/ufw || return 1
     for port in "${ports[@]}"; do run ufw allow "$port" || return 1; done
     run ufw default allow outgoing && run ufw default deny incoming && run ufw enable || return 1
-    (( DRY_RUN )) || ufw status verbose
+    ufw status verbose
     say 'Test required services immediately. If connectivity breaks, run sudo ufw disable at the console, then review the saved rules.'
 }
 
@@ -321,9 +345,7 @@ services_menu() {
     case $KEY in d) action=disable;; e) action=enable;; *) return;; esac
     say "PLAN: systemctl $action --now $unit. Socket/path/timer activation and dependencies can restart services."
     confirm 'Does this match the README requirements?' || return
-    if (( ! DRY_RUN )); then
-        { systemctl is-enabled "$unit"; systemctl is-active "$unit"; } > "$STATE/service-$unit.before"
-    fi
+    { systemctl is-enabled "$unit"; systemctl is-active "$unit"; :; } > "$STATE/service-$unit.before" || return 1
     run systemctl "$action" --now "$unit"
 }
 
@@ -353,21 +375,105 @@ packages_menu() {
     esac
 }
 
+install_hardening_dropin() {
+    local target=$1 contents=$2 directory=${1%/*} staged
+    if [[ -L $directory || -L $target || ( -e $target && ! -f $target ) ]]; then
+        warn "Unexpected configuration path: $target."
+        return 1
+    fi
+    backup "$target" || return 1
+    if [[ ! -d $directory ]]; then
+        run install -d -o root -g root -m 0755 -- "$directory" || return 1
+    fi
+    staged=$(mktemp "$directory/.cyberpatriot-XXXXXXXX") || return 1
+    if ! printf '%s\n' "$contents" > "$staged" ||
+        ! chmod 0644 -- "$staged" ||
+        ! run mv -fT -- "$staged" "$target"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+}
+
+harden_kernel_setting() {
+    local setting=$1 value=$2 target=$3 current
+    current=$(sysctl -n "$setting") || return 1
+    if [[ $setting == kernel.yama.ptrace_scope && ( $current == 2 || $current == 3 ) ]]; then
+        say "$setting is already stricter ($current)."
+        return
+    fi
+    say "$setting is currently $current. Requested value: $value."
+    confirm "Set $setting=$value now and at boot?" || return
+    printf '%s=%s\n' "$setting" "$current" >> "$STATE/kernel-before.log" || return 1
+    install_hardening_dropin "$target" "$setting=$value" || return 1
+    if ! run sysctl -w "$setting=$value" || [[ $(sysctl -n "$setting") != "$value" ]]; then
+        warn "Runtime change failed or did not verify. Review $target and its backup; the on-disk setting was saved."
+        return 1
+    fi
+    say 'Runtime value verified. Later system configuration can override it at boot.'
+}
+
+persistent_journal() {
+    local target=/etc/systemd/journald.conf.d/90-cyberpatriot-storage.conf effective
+    command -v systemd-analyze >/dev/null && command -v journalctl >/dev/null || return 1
+    say 'Persistent journald storage retains logs across reboots and uses disk space.'
+    journalctl --disk-usage
+    confirm 'Configure persistent systemd journal storage?' || return
+    install_hardening_dropin "$target" $'[Journal]\nStorage=persistent' || return 1
+    effective=$(systemd-analyze cat-config systemd/journald.conf | awk '
+        /^[[:space:]]*\[/ { section=$0; gsub(/[[:space:]]/,"",section) }
+        section=="[Journal]" && /^[[:space:]]*Storage[[:space:]]*=/ {
+            sub(/^[^=]*=/,""); gsub(/[[:space:]]/,""); value=$0
+        }
+        END { print value }
+    ') || return 1
+    if [[ $effective != persistent ]]; then
+        warn "A later journal setting overrides $target. Review the merged configuration before restarting journald."
+        return 1
+    fi
+    say 'Persistent storage is set in the merged configuration.'
+    if confirm 'Restart systemd-journald and flush logs to disk now?'; then
+        run systemctl restart systemd-journald.service && run journalctl --flush || return 1
+        journalctl --disk-usage
+    fi
+}
+
+extra_hardening_menu() {
+    say 'Y limits debugger attachment to unrelated processes and may affect development tools.'
+    say 'I makes the kernel ignore broadcast ICMP echo requests.'
+    say 'T restricts opening files owned by other users in shared directories such as /tmp.'
+    say 'J retains system logs across reboots. F records blocked traffic through UFW.'
+    key '[Y] Debugger restrictions  [I] Broadcast ping protection  [T] Shared temp file protection  [J] Persistent journal  [F] Firewall logging  [B] Back: ' || return
+    case $KEY in
+        y) harden_kernel_setting kernel.yama.ptrace_scope 1 /etc/sysctl.d/90-cyberpatriot-ptrace.conf;;
+        i) harden_kernel_setting net.ipv4.icmp_echo_ignore_broadcasts 1 /etc/sysctl.d/90-cyberpatriot-icmp.conf;;
+        t)
+            say 'Applications sharing files through public directories may be affected.'
+            harden_kernel_setting fs.protected_regular 2 /etc/sysctl.d/90-cyberpatriot-regular.conf
+            harden_kernel_setting fs.protected_fifos 2 /etc/sysctl.d/90-cyberpatriot-fifos.conf
+            ;;
+        j) persistent_journal;;
+        f)
+            command -v ufw >/dev/null || { warn 'UFW is unavailable.'; return 1; }
+            ufw status verbose
+            if confirm 'Set UFW logging to low? This logs blocked traffic at a limited rate when UFW is active.'; then
+                backup /etc/ufw && run ufw logging low || return 1
+                ufw status verbose
+            fi
+            ;;
+    esac
+}
+
 sysctl_menu() {
     local conf=/etc/sysctl.d/60-cyberpatriot-local.conf tmp
     local -a keys=(kernel.randomize_va_space kernel.kptr_restrict fs.suid_dumpable fs.protected_hardlinks fs.protected_symlinks)
     local -a values=(2 2 0 1 1)
     say 'Optional kernel settings: ASLR=2, restrict kernel pointer exposure=2, disable privileged core dumps, protect hardlinks/symlinks.'
     say 'These may affect debugging or unusual applications. Network forwarding and IPv6 are left to README-specific review.'
-    confirm 'Preview/apply these five settings?' || return
+    confirm 'Apply these five settings?' || return
     command -v sysctl >/dev/null || return
     local i
     for i in "${!keys[@]}"; do sysctl "${keys[$i]}" || return 1; done
     backup "$conf" || return 1
-    if (( DRY_RUN )); then
-        for i in "${!keys[@]}"; do say "PREVIEW: ${keys[$i]}=${values[$i]} (live and $conf)"; done
-        return
-    fi
     tmp=$(mktemp "$STATE/sysctl-XXXXXX.conf") || return 1
     : > "$tmp"
     for i in "${!keys[@]}"; do
@@ -415,30 +521,13 @@ logging_menu() {
     done
 }
 
-toggle_mode() {
-    local answer chosen
-    if (( ! DRY_RUN )); then DRY_RUN=1; say 'Preview mode enabled.'; return; fi
-    say 'APPLY mode runs selected changes. E/L/R act immediately on the displayed user.'
-    say 'Use a working VM console. Read the README and finish forensic questions first.'
-    if [[ -z $RECOVERY ]]; then
-        prompt chosen 'Name of a verified working sudo administrator to protect: ' "${OPERATOR:-}" || return
-        if ! eligible_user "$chosen" || ! group_member "$chosen" sudo; then
-            warn 'Choose a regular local user in the sudo group.'; return 1
-        fi
-        sudo_review "$chosen"
-        confirm 'Have you verified that account can log in and run sudo successfully?' || return
-        RECOVERY=$chosen
-    fi
-    prompt answer 'Type APPLY to enable changes: ' || return
-    if [[ $answer == APPLY ]]; then DRY_RUN=0; log 'APPLY mode enabled'; else say 'Still in preview.'; fi
-}
 
 main() {
     local arg
     for arg in "$@"; do
         case $arg in
-            --help|-h) say 'Usage: sudo bash cyberpatriot-debian12.sh [--audit]'; say 'Default: interactive preview; --audit: report only, without prompts.'; return 0;;
-            --audit) ;; *) warn "Unknown option: $arg"; return 2;;
+            --help|-h) say 'Usage: sudo bash cyberpatriot-debian12.sh'; say 'Opens the interactive hardening menu.'; return 0;;
+            *) warn "Unknown option: $arg"; return 2;;
         esac
     done
     (( EUID == 0 )) || { warn 'Run with sudo bash cyberpatriot-debian12.sh'; return 1; }
@@ -453,8 +542,7 @@ main() {
     local configured_min
     configured_min=$(awk '$1=="UID_MIN" {v=$2} END {print v}' /etc/login.defs)
     [[ $configured_min =~ ^[0-9]+$ ]] && (( configured_min >= 1000 )) && UID_MIN=$configured_min
-    if [[ ${1:-} == --audit ]]; then audit; return; fi
-    [[ -t 0 && -t 1 ]] || { warn 'Interactive mode requires a terminal. Use --audit for report-only output.'; return 1; }
+    [[ -t 0 && -t 1 ]] || { warn 'Interactive mode requires a terminal.'; return 1; }
     # /run is root-managed; lock inside a private, verified directory.
     if [[ ! -e /run/cyberpatriot-helper ]]; then mkdir -m 0700 /run/cyberpatriot-helper || return 1; fi
     if [[ -L /run/cyberpatriot-helper || ! -d /run/cyberpatriot-helper || $(stat -c '%u:%a' /run/cyberpatriot-helper) != 0:700 ]]; then
@@ -466,23 +554,22 @@ main() {
     [[ -d /var/backups && ! -L /var/backups ]] || { warn '/var/backups is unavailable.'; return 1; }
     STATE=$(mktemp -d /var/backups/cyberpatriot-XXXXXXXX) || return 1
     mkdir -m 0700 "$STATE/backups" || return 1
-    log 'Session started in PREVIEW mode' || return 1
+    log 'Session started' || return 1
     trap 'printf "\nStopped. Backups and logs: %s\n" "$STATE"; exit 130' INT TERM
     say "Debian 12 helper | backups and reports: $STATE"
-    say 'Default PREVIEW prints intended changes. It writes only private reports/logs, not security settings.'
+    say 'Selected changes take effect after confirmation. Follow the image README.'
     while :; do
         say ''
-        if (( DRY_RUN )); then say 'MODE: PREVIEW'; else say 'MODE: APPLY'; fi
-        say '1 Audit     2 README user lists     3 Users (E/L/R)     4 Password policy'
+        say '1 System inventory   2 Extra hardening   3 Review users   4 Password policy'
         say '5 SSH       6 Firewall             7 Services          8 Packages/updates'
         say '9 File permissions   K Kernel settings   F File search   J Logging/AppArmor'
-        say 'M Toggle preview/apply   B Backup information   Q Quit'
+        say 'B Backup information   Q Quit'
         key 'Choice: ' || break
         case $KEY in
-            1) audit_menu;; 2) read_readme_users;; 3) users_menu;; 4) password_menu;;
+            1) audit_menu;; 2) extra_hardening_menu;; 3) users_menu;; 4) password_menu;;
             5) ssh_menu;; 6) firewall_menu;; 7) services_menu;; 8) packages_menu;;
             9) permissions_menu;; k) sysctl_menu;; f) file_audit_menu;; j) logging_menu;;
-            m) toggle_mode;; b) say "Backups: $STATE/backups | actions: $STATE/actions.log";
+            b) say "Backups: $STATE/backups | actions: $STATE/actions.log";
                 say 'Backups are first-seen originals for this session. SSH also makes per-edit rollback copies.';
                 say 'No automatic global restore: account databases, firewall state, packages and sessions require separate recovery. See the guide.';;
             q) break;; *) say 'Choose one of the displayed keys.';;
@@ -496,10 +583,6 @@ atomic_config_install() {
     if [[ ! -f "$candidate" || -L "$candidate" || ! -f "$target" || -L "$target" ]]; then
         warn 'Atomic configuration installation requires regular, non-symlink files.'
         return 1
-    fi
-    if (( DRY_RUN )); then
-        say "PREVIEW: would back up $target and replace it atomically, preserving its metadata."
-        return 0
     fi
     backup "$target" || { warn "Backup failed; $target left unchanged."; return 1; }
     staged=$(mktemp "${target%/*}/.cyberpatriot-config.XXXXXXXX") || return 1
@@ -528,6 +611,7 @@ ssh_menu() {
     confirm 'Disable root SSH login (PermitRootLogin no)?' && additions+=$'PermitRootLogin no\n'
     confirm 'Disallow empty SSH passwords (PermitEmptyPasswords no)?' && additions+=$'PermitEmptyPasswords no\n'
     confirm 'Disable SSH X11 forwarding (may break required graphical forwarding)?' && additions+=$'X11Forwarding no\n'
+    confirm 'Disable SSH TCP forwarding? This can break tunnels or SSH jump hosts.' && additions+=$'AllowTcpForwarding no\n'
     confirm 'Limit SSH authentication attempts per connection to 3?' && additions+=$'MaxAuthTries 3\n'
     if confirm 'Disable password AND keyboard-interactive SSH authentication?'; then
         say 'This can lock out authorized users without working SSH keys. Existing sessions do not prove a new login will work.'
@@ -564,11 +648,6 @@ ssh_menu() {
     say 'Proposed SSH configuration changes:'
     diff -u -- "$target" "$candidate" || :
     say 'Match sections can override global options. Review per-user exceptions separately.'
-    if (( DRY_RUN )); then
-        say 'PREVIEW: would back up the file, validate with sshd -t and -T, install it, and reload active SSH.'
-        rm -f -- "$candidate"
-        return
-    fi
     confirm 'Apply this SSH change?' || { rm -f -- "$candidate"; return; }
     if ! /usr/sbin/sshd -t -f "$target"; then
         warn 'The existing SSH configuration fails validation. Repair it before using this menu.'
@@ -626,10 +705,31 @@ ssh_menu() {
     rm -f -- "$candidate"
 }
 
+password_age_user() {
+    local user=$1 minimum maximum warning
+    eligible_user "$user" || return 1
+    chage -l -- "$user" || return 1
+    say 'A lower maximum can immediately expire an old password and break required logins or scheduled jobs.'
+    prompt minimum 'Minimum password age in days [1]: ' 1 || return 1
+    prompt maximum 'Maximum password age in days [90]: ' 90 || return 1
+    prompt warning 'Warning days before expiry [7]: ' 7 || return 1
+    if [[ ! "$minimum" =~ ^[0-9]{1,5}$ || ! "$maximum" =~ ^[0-9]{1,5}$ || ! "$warning" =~ ^[0-9]{1,5}$ ]]; then
+        warn 'Enter whole numbers from 0 through 99999.'; return 1
+    fi
+    minimum=$((10#$minimum)); maximum=$((10#$maximum)); warning=$((10#$warning))
+    if (( maximum < 1 || minimum > maximum || warning > maximum )); then
+        warn 'Maximum must be positive; minimum and warning must not exceed maximum.'; return 1
+    fi
+    confirm "Apply min=$minimum, max=$maximum, warning=$warning to $user?" || return 1
+    account_backup || return 1
+    run chage -m "$minimum" -M "$maximum" -W "$warning" -- "$user" || return 1
+    chage -l -- "$user"
+}
+
 password_menu() {
-    local choice user minimum maximum warning length candidate target override
-    say 'Password settings: [F] Future-account aging  [A] Existing-account aging  [P] Set one password  [Q] Password quality  [B] Back'
-    prompt choice 'Choose F/A/P/Q/B [B]: ' B || return
+    local choice minimum maximum warning length candidate target override
+    say 'Password settings: [F] Future-account aging  [Q] Password quality  [B] Back'
+    prompt choice 'Choose F/Q/B [B]: ' B || return
     case "${choice,,}" in
         f)
             target=/etc/login.defs
@@ -657,35 +757,6 @@ password_menu() {
                 atomic_config_install "$candidate" "$target" || warn 'Could not update login.defs.'
             fi
             rm -f -- "$candidate"
-            ;;
-        a|p)
-            prompt user 'Local username: ' || return
-            if ! local_user "$user" || ! eligible_user "$user"; then
-                warn 'Choose a local human account. System-account password changes require manual review.'; return
-            fi
-            if [[ "${choice,,}" == p ]]; then
-                say "Set a unique password for $user using the standard passwd prompt; the script does not collect or store passwords."
-                say 'Root-initiated password changes may bypass quality checks unless enforce_for_root is enabled.'
-                confirm "Change the password for $user?" || return
-                account_backup || return
-                run passwd -- "$user" || warn "Password change failed for $user."
-                return
-            fi
-            chage -l -- "$user" || return
-            say 'A lower maximum can immediately expire an old password and break required logins or scheduled jobs.'
-            prompt minimum 'Minimum password age in days [1]: ' 1 || return
-            prompt maximum 'Maximum password age in days [90]: ' 90 || return
-            prompt warning 'Warning days before expiry [7]: ' 7 || return
-            if [[ ! "$minimum" =~ ^[0-9]{1,5}$ || ! "$maximum" =~ ^[0-9]{1,5}$ || ! "$warning" =~ ^[0-9]{1,5}$ ]]; then
-                warn 'Enter whole numbers from 0 through 99999.'; return
-            fi
-            minimum=$((10#$minimum)); maximum=$((10#$maximum)); warning=$((10#$warning))
-            if (( maximum < 1 || minimum > maximum || warning > maximum )); then
-                warn 'Maximum must be positive; minimum and warning must not exceed maximum.'; return
-            fi
-            confirm "Apply min=$minimum, max=$maximum, warning=$warning to $user?" || return
-            account_backup || return
-            run chage -m "$minimum" -M "$maximum" -W "$warning" -- "$user" || warn "Password-aging change failed for $user."
             ;;
         q)
             target=/etc/security/pwquality.conf

@@ -1,15 +1,12 @@
 #Requires -Version 5.1
-param([switch]$AuditOnly)
+param()
 # Windows Server 2022 helper. Run in elevated 64-bit Windows PowerShell.
-# Every session starts in preview. Domain-controller users are audit-only.
+# Read the image README and finish forensic questions before making changes.
 $ErrorActionPreference = 'Stop'
-$script:Preview = $true
 $script:State = ''
 $script:IsDC = $false
 $script:CurrentSID = ''
 $script:RecoverySID = ''
-$script:AuthorizedUsers = @()
-$script:AuthorizedAdmins = @()
 $script:RegistrySaved = @{}
 
 function Say([string]$Text) { Write-Host $Text }
@@ -39,7 +36,6 @@ function Write-Log([string]$Text) {
     Add-Content -LiteralPath (Join-Path $script:State 'actions.log') -Value "$(Get-Date -Format o) $Text" -Encoding UTF8
 }
 function Invoke-Change([string]$Description, [scriptblock]$Action) {
-    if ($script:Preview) { Say "PREVIEW: $Description"; return }
     Write-Log "BEGIN $Description"
     try {
         & $Action
@@ -108,7 +104,7 @@ function New-PrivateSession {
     if (Test-Path -LiteralPath $path) { throw 'Session path already exists.' }
     [IO.Directory]::CreateDirectory($path, $acl) | Out-Null
     $script:State = $path
-    Write-Log 'Started in PREVIEW mode'
+    Write-Log 'Session started'
 }
 function Show-Audit {
     Say '=== Server identity and role ==='
@@ -172,7 +168,7 @@ function Show-PasswordPolicy {
         Warn 'Lockout can interrupt required logins and services. Keep a working console administrator available.'
     } else { return }
     $settings | Format-Table -AutoSize | Out-Host
-    if (-not (Confirm 'Apply/preview exactly these local settings?')) { return }
+    if (-not (Confirm 'Apply exactly these local settings?')) { return }
     Invoke-Change 'Apply selected local password/account-lockout policy' {
         $token = [guid]::NewGuid().ToString('N')
         $before = Join-Path $script:State "policy-before-$token.inf"
@@ -218,7 +214,7 @@ function Show-SecurityOptions {
 function Show-AuditPolicy {
     Invoke-Native 'auditpol.exe' @('/get','/category:*')
     Say 'Optional: enable success/failure auditing for Logon, User Account Management and Credential Validation.'
-    if (-not (Confirm 'Apply/preview these audit settings?')) { return }
+    if (-not (Confirm 'Apply these audit settings?')) { return }
     Invoke-Change 'Enable selected advanced audit subcategories' {
         $backup = Join-Path $script:State "audit-before-$([guid]::NewGuid().ToString('N')).csv"
         Invoke-Native 'auditpol.exe' @('/backup',"/file:$backup")
@@ -280,19 +276,59 @@ function Show-FileSearch {
     $files | Format-Table -AutoSize | Out-Host
     Say "Report: $file | Inaccessible paths/errors: $($errors.Count). No files deleted."
 }
-function Toggle-Mode {
-    if (-not $script:Preview) { $script:Preview = $true; Say 'Preview enabled.'; return }
-    Say 'APPLY mode performs selected changes. User E/L/R acts immediately on the displayed account.'
-    if (-not (Confirm 'Are you at a working VM console, with the README and forensic questions reviewed?')) { return }
-    if (-not $script:IsDC -and -not $script:RecoverySID) {
-        $script:RecoverySID = Select-RecoveryAdmin
-        if (-not $script:RecoverySID) { return }
-    }
-    if ((Read-Text 'Type APPLY to enable changes') -ceq 'APPLY') {
-        Write-Log 'Enabling APPLY mode'
-        $script:Preview = $false
+function Show-ExtraHardening {
+    Say 'L disables LLMNR fallback name resolution. Check that required hosts resolve through DNS.'
+    Say 'S requires signing on outbound SMB connections. Older or guest-only shares may stop working.'
+    Say 'P records Windows PowerShell script contents, which can include secrets.'
+    Say 'F records dropped packets in Windows Firewall logs.'
+    switch (Read-Key '[L] LLMNR  [S] SMB client signing  [P] PowerShell logging  [F] Firewall logging  [B] Back: ') {
+        'L' {
+            if (Confirm 'Disable LLMNR on this machine after checking required DNS names?') {
+                Invoke-Change 'Disable LLMNR' {
+                    Set-RegistryDword 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' 'EnableMulticast' 0
+                    Say 'Policy value saved. Test name resolution for required services.'
+                }
+            }
+        }
+        'S' {
+            Get-SmbClientConfiguration | Select-Object RequireSecuritySignature | Format-List | Out-Host
+            if (Confirm 'Require SMB client signing after checking that required file servers support it?') {
+                Invoke-Change 'Require outbound SMB signing' {
+                    Save-Data 'smb-client-before' (Get-SmbClientConfiguration)
+                    Set-SmbClientConfiguration -RequireSecuritySignature $true -Confirm:$false
+                    if (-not (Get-SmbClientConfiguration).RequireSecuritySignature) {
+                        throw 'The SMB client signing requirement did not verify.'
+                    }
+                    Say 'Signing requirement verified. Test new connections to required shares.'
+                }
+            }
+        }
+        'P' {
+            if (Confirm 'Enable Windows PowerShell script block logging after checking log access and handling of secrets?') {
+                Invoke-Change 'Enable Windows PowerShell script block logging' {
+                    Set-RegistryDword 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' 'EnableScriptBlockLogging' 1
+                    Say 'Policy value saved. Check event 4104 in Microsoft-Windows-PowerShell/Operational from a new session.'
+                }
+            }
+        }
+        'F' {
+            Get-NetFirewallProfile -PolicyStore ActiveStore |
+                Format-Table Name,LogBlocked,LogFileName,LogMaxSizeKilobytes -AutoSize | Out-Host
+            if (Confirm 'Log dropped packets on Domain, Private and Public profiles? This increases log traffic.') {
+                Invoke-Change 'Enable Windows Firewall dropped-packet logging' {
+                    Save-CPFirewallState
+                    Set-NetFirewallProfile -PolicyStore PersistentStore -Name Domain,Private,Public -LogBlocked True
+                    $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
+                    if ($profiles.Count -ne 3 -or @($profiles | Where-Object { [string]$_.LogBlocked -ne 'True' }).Count) {
+                        throw 'Dropped-packet logging did not verify for all three effective profiles. Review Group Policy.'
+                    }
+                    $profiles | Format-Table Name,LogBlocked,LogFileName,LogMaxSizeKilobytes -AutoSize | Out-Host
+                }
+            }
+        }
     }
 }
+
 function Start-Helper {
     if (-not [Environment]::Is64BitProcess) { throw 'Open 64-bit Windows PowerShell.' }
     if ($PSVersionTable.PSEdition -ne 'Desktop') { throw 'Use Windows PowerShell 5.1 (powershell.exe), not PowerShell 7.' }
@@ -305,23 +341,22 @@ function Start-Helper {
     $script:IsDC = [int]$computer.DomainRole -in @(4,5)
     $script:CurrentSID = $identity.User.Value
     if (-not $script:IsDC) { Import-Module Microsoft.PowerShell.LocalAccounts }
-    if (-not $AuditOnly -and $Host.Name -ne 'ConsoleHost') { throw 'Use the normal Windows PowerShell console; single-key menus are not supported in ISE.' }
+    if ($Host.Name -ne 'ConsoleHost') { throw 'Use the normal Windows PowerShell console; single-key menus are not supported in ISE.' }
     New-PrivateSession
     Say "Server 2022 helper | Reports and snapshots: $script:State"
+    Say 'Selected changes take effect after confirmation. Follow the image README.'
     Say "Domain controller: $script:IsDC | Domain joined: $($computer.PartOfDomain)"
     if ($computer.PartOfDomain) { Warn 'Domain Group Policy may override local settings. This helper does not edit domain GPOs.' }
-    if ($AuditOnly) { Show-Audit; return }
     while ($true) {
         Say ''
-        if ($script:Preview) { Say 'MODE: PREVIEW' } else { Say 'MODE: APPLY' }
-        Say '1 Audit  2 README users  3 Users E/L/R  4 Password/lockout policy'
+        Say '1 System inventory  2 Extra hardening  3 Review users  4 Password/lockout policy'
         Say '5 Firewall  6 RDP  7 SMB  8 Security options  9 Audit logging'
         Say 'D Defender  S Services  F File search  U Update guidance'
-        Say 'M Preview/apply  B Snapshot information  Q Quit'
+        Say 'B Snapshot information  Q Quit'
         try {
             switch (Read-Key 'Choice: ') {
                 '1' { Show-Audit }
-                '2' { Set-ReadmeUsers }
+                '2' { Show-ExtraHardening }
                 '3' { Show-UsersMenu }
                 '4' { Show-PasswordPolicy }
                 '5' { Show-FirewallMenu }
@@ -337,7 +372,6 @@ function Start-Helper {
                     Say 'Review WSUS/domain policy and restart requirements. Get-WindowsUpdate is not a built-in cmdlet.'
                     Say 'No updates, third-party modules, or automatic restarts are installed by this helper.'
                 }
-                'M' { Toggle-Mode }
                 'B' {
                     Say "Private files: $script:State"
                     Say 'Registry XML records original types/values; .wfw, .inf, CSV and account metadata cover selected actions.'
@@ -357,12 +391,6 @@ function Get-DirectLocalGroups($User) {
         $members = @(Get-LocalGroupMember -Group $group -ErrorAction Stop)
         if (@($members | Where-Object { $_.SID.Value -eq $sid }).Count) { $group }
     }
-}
-
-function Get-ExactLocalUser([string]$Name) {
-    $found = @(Get-LocalUser -ErrorAction Stop | Where-Object { $_.Name -eq $Name })
-    if ($found.Count -ne 1) { throw 'Enter one exact local username, without a domain prefix.' }
-    return $found[0]
 }
 
 function Test-ProtectedLocalUser($User) {
@@ -386,45 +414,6 @@ function Save-UserMetadata($User) {
     }
 }
 
-function Set-ReadmeUsers {
-    if ($script:IsDC) { Warn 'DC account management is read-only in this helper.'; return }
-    Say 'Enter usernames separated by commas. Include admins in the full authorized-user list.'
-    $all = Read-Text 'All authorized local usernames (blank clears)' ''
-    $admins = Read-Text 'Authorized administrators (subset, comma separated)' ''
-    $users = @($all.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
-    $adminList = @($admins.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
-    foreach ($name in $adminList) {
-        if ($name -notin $users) { throw "Administrator '$name' must also be in the authorized-user list." }
-    }
-    $script:AuthorizedUsers = $users
-    $script:AuthorizedAdmins = $adminList
-    $existing = @(Get-LocalUser -ErrorAction Stop | Select-Object -ExpandProperty Name)
-    foreach ($name in $users) {
-        if ($name -notin $existing) { Warn "Expected local user missing: $name. Review and create manually if required." }
-    }
-    Say 'Lists provide labels and protect authorized users from removal. They do not change accounts.'
-}
-
-function Select-RecoveryAdmin {
-    if ($script:IsDC) { return '' }
-    $local = @(Get-LocalUser -ErrorAction Stop)
-    $current = @($local | Where-Object { $_.SID.Value -eq $script:CurrentSID })
-    $default = ''
-    if ($current.Count -eq 1) { $default = $current[0].Name }
-    $name = Read-Text 'Local administrator to protect (verified working login)' $default
-    $user = Get-ExactLocalUser $name
-    $group = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction Stop
-    $members = @(Get-LocalGroupMember -Group $group -ErrorAction Stop)
-    if (-not $user.Enabled -or -not @($members | Where-Object { $_.SID.Value -eq $user.SID.Value }).Count) {
-        throw 'Choose an enabled local user that is a direct member of Administrators.'
-    }
-    Say ("Protecting {0}\{1}, SID {2}" -f $env:COMPUTERNAME, $user.Name, $user.SID.Value)
-    if (-not (Confirm 'Have you tested that account can sign in and open an elevated PowerShell window?')) {
-        throw 'Recovery administrator not verified; staying in preview.'
-    }
-    return $user.SID.Value
-}
-
 function Assert-LocalUserUnused($User) {
     $sid = $User.SID.Value
     $qualified = $env:COMPUTERNAME + '\' + $User.Name
@@ -441,28 +430,16 @@ function Assert-LocalUserUnused($User) {
     if ($tasks.Count) { throw ('A scheduled task uses this account: ' + (($tasks.TaskName) -join ', ')) }
 }
 
-function Show-LocalUserDetails($User) {
-    $label = 'README list not entered'
-    if (@($script:AuthorizedUsers).Count) {
-        $label = 'NOT on your entered authorized-user list: review README'
-        if ($User.Name -in $script:AuthorizedUsers) { $label = 'Authorized user' }
-        if ($User.Name -in $script:AuthorizedAdmins) { $label = 'Authorized administrator' }
-    }
-    Say ("`n===== {0}\{1} | {2} =====" -f $env:COMPUTERNAME, $User.Name, $label)
-    Say ("SID: {0} | Enabled: {1} | Password last set: {2}" -f $User.SID.Value, $User.Enabled, $User.PasswordLastSet)
-    Say ('Direct local groups: ' + ((@(Get-DirectLocalGroups $User | Select-Object -ExpandProperty Name)) -join ', '))
-    if (Test-ProtectedLocalUser $User) { Say 'PROTECTED: current/recovery or built-in account; change manually if required.' }
-}
-
 function Invoke-LocalUserChoice([string]$Choice, $User) {
     if ($script:IsDC) { throw 'Domain controller account management is read-only in this helper.' }
     $user = Get-LocalUser -SID $User.SID -ErrorAction Stop
-    if (Test-ProtectedLocalUser $user) { Warn 'Protected account; skipped.'; return }
+    if (Test-ProtectedLocalUser $user) { Warn 'Protected account; choose Keep or Skip.'; return $false }
     switch ($Choice) {
         'E' {
             $group = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction Stop
             $members = @(Get-LocalGroupMember -Group $group -ErrorAction Stop)
-            if (@($members | Where-Object { $_.SID.Value -eq $user.SID.Value }).Count) { Say 'Already a direct administrator.'; return }
+            if (@($members | Where-Object { $_.SID.Value -eq $user.SID.Value }).Count) { Say 'Already a direct administrator.'; return $true }
+            if (-not (Confirm "Give $($user.Name) administrator access as allowed by the README?")) { return $false }
             Invoke-Change "Add local $($user.Name) to Administrators" {
                 Save-UserMetadata $user
                 Add-LocalGroupMember -Group $group -Member $user -Confirm:$false -ErrorAction Stop
@@ -473,8 +450,10 @@ function Invoke-LocalUserChoice([string]$Choice, $User) {
         'L' {
             $privileged = @('S-1-5-32-544','S-1-5-32-547','S-1-5-32-548','S-1-5-32-549','S-1-5-32-550','S-1-5-32-551')
             $groups = @(Get-DirectLocalGroups $user | Where-Object { $_.SID.Value -in $privileged })
-            if (-not $groups.Count) { Say 'No listed privileged direct memberships to remove.'; return }
+            if (-not $groups.Count) { Say 'No listed privileged direct memberships to remove.'; return $true }
             Say ('Selected groups: ' + (($groups.Name) -join ', '))
+            if (-not (Confirm "Remove these privileged groups from $($user.Name)? This can cut access to required tools.")) { return $false }
+            if (-not (Protect-RecoveryAdmin $user)) { return $false }
             Invoke-Change "Remove listed privileged direct memberships for $($user.Name)" {
                 Save-UserMetadata $user
                 foreach ($group in $groups) {
@@ -486,9 +465,10 @@ function Invoke-LocalUserChoice([string]$Choice, $User) {
             Say 'Lowering affects listed direct memberships only. Nested groups, user rights, ACLs and existing sessions still need review.'
         }
         'R' {
-            if ($user.Name -in $script:AuthorizedUsers) { Warn 'User is on your authorized list. Correct the list first if needed.'; return }
             Say 'Removal checks loaded profiles, reported logon sessions, services and scheduled tasks. Review other application dependencies manually.'
+            if (-not (Confirm "Delete local account $($user.Name) and retain its profile? Confirm the README and account dependencies.")) { return $false }
             Assert-LocalUserUnused $user
+            if (-not (Protect-RecoveryAdmin $user)) { return $false }
             Invoke-Change "DELETE local account $($user.Name); retain profile files" {
                 Assert-LocalUserUnused $user
                 Save-UserMetadata $user
@@ -500,7 +480,7 @@ function Invoke-LocalUserChoice([string]$Choice, $User) {
         }
         'P' {
             Say 'An administrator password RESET can affect encrypted files, saved credentials, services and tasks.'
-            if (-not (Confirm 'Have you reviewed those dependencies and want to reset this password?')) { return }
+            if (-not (Confirm "Reset the password for $($user.Name) after reviewing those dependencies?")) { return $false }
             Invoke-Change "Reset password for local $($user.Name)" {
                 Save-UserMetadata $user
                 $password = Read-Host 'New unique password (hidden)' -AsSecureString
@@ -515,6 +495,7 @@ function Invoke-LocalUserChoice([string]$Choice, $User) {
         Say 'A new sign-in is needed for group changes. This script does not terminate existing sessions.'
         Show-LocalUserDetails (Get-LocalUser -SID $user.SID -ErrorAction Stop)
     }
+    return $true
 }
 
 function Show-DomainUsers {
@@ -546,24 +527,50 @@ function Show-DomainUsers {
     Say 'Use Active Directory administration tools for README-specific changes. Review each account''s effective policy and group privileges before changing it.'
 }
 
+function Protect-RecoveryAdmin($Target) {
+    $members = @(Get-LocalGroupMember -SID 'S-1-5-32-544')
+    $candidates = @(Get-LocalUser | Where-Object {
+        $sid = $_.SID.Value
+        $_.Enabled -and $sid -ne $Target.SID.Value -and $sid -in @($members | ForEach-Object { $_.SID.Value })
+    } | Sort-Object @{E={ $_.SID.Value -eq $script:CurrentSID };Descending=$true}, Name)
+    foreach ($candidate in $candidates) {
+        if ($candidate.SID.Value -eq $script:RecoverySID -or
+            (Confirm "Have you tested that $($candidate.Name) can sign in at the console and open elevated PowerShell?")) {
+            $script:RecoverySID = $candidate.SID.Value
+            return $true
+        }
+    }
+    Warn 'Verify a different local administrator before lowering or removing this account.'
+    return $false
+}
+
+function Show-LocalUserDetails($User) {
+    Say ("`n===== {0}\{1} =====" -f $env:COMPUTERNAME, $User.Name)
+    Say ("SID: {0} | Enabled: {1} | Password last set: {2} | Password expires: {3}" -f $User.SID.Value, $User.Enabled, $User.PasswordLastSet, $User.PasswordExpires)
+    Say ('Direct local groups: ' + ((@(Get-DirectLocalGroups $User | Select-Object -ExpandProperty Name)) -join ', '))
+    if (Test-ProtectedLocalUser $User) { Say 'Protected account. Review any required changes manually.' }
+}
+
 function Show-UsersMenu {
     if ($script:IsDC) { Show-DomainUsers; return }
-    Say 'E=elevate, L=lower, R=remove account/keep profile, P=password, S=skip, Q=back.'
-    Say 'In APPLY mode, E/L/R act on the displayed account immediately, without Enter or another confirmation.'
-    Say 'Removal cannot be undone by recreating the username. Account exports are metadata, not complete account backups.'
-    $choice = Read-Key '[A]ll local accounts, [O]ne username, [B]ack'
-    $users = @()
-    if ($choice -eq 'A') { $users = @(Get-LocalUser -ErrorAction Stop | Sort-Object Name) }
-    elseif ($choice -eq 'O') { $users = @(Get-ExactLocalUser (Read-Text 'Exact local username' '')) }
-    else { return }
+    Say 'Compare each account with the README. Keep records a reviewed account. Skip lets you revisit it later.'
+    Say 'Removing an account keeps the profile files. Recreating the same name will give it a different SID.'
+    $users = @(Get-LocalUser | Sort-Object Name)
+    if (-not $users.Count) { Say 'No local accounts found.'; return }
     foreach ($user in $users) {
-        Show-LocalUserDetails $user
-        $action = Read-Key '[E]levate [L]ower [R]emove [P]assword [S]kip [Q]back'
-        if ($action -eq 'Q') { return }
-        if ($action -in @('E','L','R','P')) {
-            try { Invoke-LocalUserChoice $action $user }
-            catch { Warn $_.Exception.Message }
-        } else { Say 'Skipped.' }
+        try { Show-LocalUserDetails $user }
+        catch { Warn "Could not review $($user.Name): $($_.Exception.Message)"; continue }
+        $nextUser = $false
+        while (-not $nextUser) {
+            $action = Read-Key '[K]eep [E]levate [L]ower [R]emove [P]assword [S]kip [Q]back: '
+            if ($action -eq 'Q') { return }
+            if ($action -eq 'K') { Write-Log "REVIEW kept account $($user.Name) ($($user.SID.Value))"; break }
+            if ($action -eq 'S') { break }
+            if ($action -in @('E','L','R','P')) {
+                try { $nextUser = Invoke-LocalUserChoice $action $user }
+                catch { Warn $_.Exception.Message }
+            } else { Say 'Choose one of the displayed keys.' }
+        }
     }
 }
 
@@ -622,7 +629,7 @@ function Show-FirewallMenu {
         Save-CPFirewallState
         $currentRules = @(Get-CPFirewallRules)
         foreach ($rule in $wanted) {
-            if (@($currentRules | Where-Object { $_.Name -eq $rule.Name }).Count) { throw "Rule appeared since preview: $($rule.Name). Stopped." }
+            if (@($currentRules | Where-Object { $_.Name -eq $rule.Name }).Count) { throw "Rule appeared during review: $($rule.Name). Stopped." }
         }
         foreach ($rule in $wanted) {
             New-NetFirewallRule -Name $rule.Name -DisplayName $rule.Name -Direction Inbound -Action Allow -Enabled True -Profile Any -Protocol $rule.Protocol -LocalPort $rule.Port -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
@@ -674,7 +681,7 @@ function Show-RdpMenu {
             Save-RegistryValue $base 'fDenyTSConnections'
             Save-RegistryValue $tcp 'UserAuthentication'
             $fresh = @(Get-CPFirewallRules)
-            if (@($fresh | Where-Object { $_.Name -eq $ruleName }).Count) { throw 'The RDP rule appeared since preview; stopped.' }
+            if (@($fresh | Where-Object { $_.Name -eq $ruleName }).Count) { throw 'The RDP rule appeared during review; stopped.' }
             New-NetFirewallRule -Name $ruleName -DisplayName $ruleName -Direction Inbound -Action Allow -Enabled True -Profile Any -Protocol TCP -LocalPort $port -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
             Set-RegistryDword $tcp 'UserAuthentication' 1
             Set-RegistryDword $base 'fDenyTSConnections' 0
