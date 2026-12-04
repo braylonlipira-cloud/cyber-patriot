@@ -1,7 +1,7 @@
 #!/bin/bash
 # CyberPatriot Linux Mint 21.x helper.
 # Run: sudo bash cyberpatriot-mint21.sh
-# A runs the default pass immediately. R sets optional cleanup and inbound ports.
+# A runs the default pass immediately. P restores pass changes. R sets exceptions and required ports.
 # References: Ripper1004/CyberPatriot-Toolkit (Linux), Minagera/CyberPatriot
 # (Linux password/firewall examples), ansible-lockdown/UBUNTU22-CIS (Jammy).
 # Read the image README and finish forensic questions before making changes.
@@ -12,9 +12,15 @@ umask 077
 set -o pipefail
 
 STATE=''
-ROUND_REMOVE_SOFTWARE=0
-ROUND_STOP_FTP=0
-ROUND_QUARANTINE_MP3=0
+ROUND_REMOVE_SOFTWARE=1
+ROUND_STOP_FTP=1
+ROUND_QUARANTINE_MP3=1
+ROUND_KEEP_SMB1=0
+ROUND_KEEP_ANON_FTP=0
+ROUND_KEEP_AUTOLOGIN=0
+ROUND_KEEP_LEGACY=0
+ROUND_KEEP_WEB_INDEX=0
+ROUND_KEEP_SSH_TRANSPORT=0
 BATCH_UFW_PORTS=''
 OPERATOR=${SUDO_USER:-}
 RECOVERY=''
@@ -583,7 +589,7 @@ quarantine_mp3() {
 
 quarantine_mp3_path() {
     local target=$1
-    run python3 -I - "$target" "$STATE" <<'PYTHON'
+    run python3 -I - "$target" "${2:-$STATE}" <<'PYTHON'
 import json
 import os
 from pathlib import PurePosixPath
@@ -611,7 +617,11 @@ try:
     dest = os.open(folder, flags)
     try:
         with open(os.path.join(folder, "origin.json"), "x", encoding="utf-8") as record:
-            json.dump({"original": raw, "saved_as": "file", "uid": info.st_uid, "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode)}, record)
+            parent = os.fstat(source)
+            json.dump({"original": raw, "saved_as": "file", "uid": info.st_uid, "gid": info.st_gid,
+                       "mode": stat.S_IMODE(info.st_mode), "parent": [parent.st_dev, parent.st_ino],
+                       "identity": [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                                    info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)]}, record)
         os.rename(path.name, "file", src_dir_fd=source, dst_dir_fd=dest)
         moved = os.stat("file", dir_fd=dest, follow_symlinks=False)
         if (moved.st_dev, moved.st_ino) != (info.st_dev, info.st_ino):
@@ -868,13 +878,14 @@ PY
         -o Acquire::Languages=none -o DPkg::Lock::Timeout=25
     )
     run apt-get "${options[@]}" update || return 1
-    /usr/bin/python3 -I - "$workdir" "$codename" > "$workdir/targets" <<'PY' || return 1
+    /usr/bin/python3 -I - "$workdir" "$codename" "$BATCH_DIR/package-upgrades.tsv" > "$workdir/targets" <<'PY' || return 1
 import pathlib
 import sys
 import apt
 import apt_pkg
 
-workdir, codename = sys.argv[1:]
+workdir, codename, report = sys.argv[1:]
+versions = ["Package\tBefore\tRequested\n"]
 for key, value in {
     "Dir::Etc::sourcelist": f"{workdir}/sources.list",
     "Dir::Etc::sourceparts": f"{workdir}/parts",
@@ -888,25 +899,19 @@ for package in cache:
     current, candidate = package.installed, package.candidate
     if not current or not candidate or not package.is_upgradable or package._pkg.selected_state == apt_pkg.SELSTATE_HOLD:
         continue
-    # A superseding Jammy update can contain a fix originally shipped in the
-    # security pocket. Keep APT's newer candidate in that case.
-    security = any(
-        apt_pkg.version_compare(version.version, current.version) > 0
-        and apt_pkg.version_compare(version.version, candidate.version) <= 0
-        and any(o.trusted and o.origin == "Ubuntu" and o.archive == "jammy-security" for o in version.origins)
-        for version in package.versions
-    )
-    targeted = candidate.source_name in {"chromium", "openssh", "sudo", "firefox", "thunderbird"}
-    if (security or targeted) and any(
+    if any(
         o.trusted and (o.origin == "Ubuntu" and o.archive in {"jammy", "jammy-security", "jammy-updates"}
                        or o.origin.lower() == "linuxmint" and o.archive == codename)
         for o in candidate.origins
     ):
         name = package.shortname if candidate.architecture == "all" else package.fullname
         print(f"{name}={candidate.version}")
+        versions.append(f"{name}\t{current.version}\t{candidate.version}\n")
+if len(versions) > 1:
+    pathlib.Path(report).write_text("".join(versions))
 PY
     mapfile -t updates < "$workdir/targets"
-    if (( ! ${#updates[@]} )); then say 'No eligible installed security or target-app updates found in the signed archives.'; return 0; fi
+    if (( ! ${#updates[@]} )); then say 'Installed packages have no eligible upgrades in the signed Mint and Ubuntu archives.'; return 0; fi
     plan=$(mktemp "$STATE/apt-plan-XXXXXXXX") || return 1
     options+=(--no-remove --no-install-recommends --only-upgrade
         -o APT::Get::allow-downgrades=false -o APT::Get::allow-change-held-packages=false
@@ -915,17 +920,32 @@ PY
     say "Selected ${#updates[@]} installed package update(s). Transaction details: $plan"
     run env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l UCF_FORCE_CONFFOLD=1 \
         apt-get "${options[@]}" --assume-yes install "${updates[@]}" </dev/null || return 1
-    local target observed
-    for target in "${updates[@]}"; do
-        observed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' -- "${target%%=*}") || return 1
-        [[ $observed == "installed ${target#*=}" ]] || { warn "Could not verify $target."; return 1; }
-    done
+    # Query the package database once for the entire upgrade, including multiarch.
+    dpkg-query -W -f='${Package}:${Architecture}\t${db:Status-Status}\t${Version}\n' > "$workdir/installed" || return 1
+    /usr/bin/python3 -I - "$BATCH_DIR/package-upgrades.tsv" "$workdir/installed" <<'PY' || return 1
+from pathlib import Path
+import sys
+
+plan, status = map(Path, sys.argv[1:])
+installed = {}
+for line in status.read_text().splitlines():
+    name, state, version = line.split("\t")
+    if state == "installed":
+        installed[name.removesuffix(":all")] = version
+missed = []
+for line in plan.read_text().splitlines()[1:]:
+    name, _, requested = line.split("\t")
+    if installed.get(name) != requested:
+        missed.append(name)
+if missed:
+    sys.exit("Upgrade did not verify for: " + ", ".join(missed))
+PY
     if [[ -e /var/run/reboot-required ]]; then say 'The system reports a reboot is needed. Schedule it after checking required services.'; fi
     return 0
 )
 
 batch_apps() {
-    batch_step 'Install signed security and target-app updates' batch_update_packages
+    batch_step 'Upgrade installed packages from signed Mint and Ubuntu archives' batch_update_packages
 }
 
 # Build a policy candidate in deterministic order. Additional pwquality snippets
@@ -1240,6 +1260,332 @@ batch_os() {
     batch_step 'AppArmor service and loaded profiles' batch_apparmor
 }
 
+# Each cleanup record belongs to the pass that changed the machine.
+penalty_restore_media() {
+    local pass=$1
+    run python3 -I - "$pass" "${2:-all}" <<'PY'
+import ctypes
+import errno
+import json
+import os
+from pathlib import Path, PurePosixPath
+import stat
+import sys
+
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+rename = ctypes.CDLL(None, use_errno=True).renameat2
+rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+mode = sys.argv[2]
+entries = sorted(Path(sys.argv[1]).glob("quarantine-*"))
+if mode not in {"list", "all"} and (not mode.isascii() or not mode.isdecimal() or int(mode) not in range(1, len(entries) + 1)):
+    raise SystemExit("Choose a listed file number.")
+restored = skipped = 0
+for number, entry in enumerate(entries, 1):
+    if mode not in {"list", "all", str(number)}:
+        continue
+    try:
+        if entry.is_symlink() or not entry.is_dir():
+            raise ValueError("invalid quarantine directory")
+        if (entry / "RESTORED").is_file():
+            if mode == str(number):
+                raise ValueError("already restored")
+            continue
+        with (entry / "origin.json").open(encoding="utf-8") as stream:
+            record = json.load(stream)
+        path = PurePosixPath(record["original"])
+        if path.parts[:2] != ("/", "home") or ".." in path.parts or path.suffix.lower() != ".mp3":
+            raise ValueError("invalid original path")
+        if mode == "list":
+            if (entry / "file").is_file():
+                print(f"  {number}  {ascii(str(path))}")
+            continue
+        parent = os.open("/", flags)
+        try:
+            for part in path.parts[1:-1]:
+                child = os.open(part, flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            info = os.fstat(parent)
+            if [info.st_dev, info.st_ino] != record["parent"]:
+                raise ValueError("original parent directory changed")
+            store = os.open(entry, flags)
+            try:
+                info = os.stat("file", dir_fd=store, follow_symlinks=False)
+                fingerprint = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                               info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)]
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or fingerprint != record["identity"]:
+                    raise ValueError("quarantined file changed")
+                # RENAME_NOREPLACE makes the final existence check atomic.
+                if rename(store, b"file", parent, os.fsencode(path.name), 1) != 0:
+                    err = ctypes.get_errno()
+                    if err == errno.EEXIST:
+                        raise ValueError("destination already exists")
+                    raise OSError(err, os.strerror(err))
+                (entry / "RESTORED").touch(exist_ok=True)
+                print("Restored", ascii(str(path)))
+                restored += 1
+            finally:
+                os.close(store)
+        finally:
+            os.close(parent)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"Review {entry.name}: {ascii(str(exc))}", file=sys.stderr)
+        skipped += 1
+if mode == "list":
+    sys.exit(0)
+print(f"Media restored: {restored}. Conflicts or incomplete records: {skipped}.")
+sys.exit(bool(skipped))
+PY
+}
+
+penalty_choose_media() {
+    local pass=$1 entry count=0 choice=all
+    for entry in "$pass"/quarantine-*; do
+        [[ -f $entry/file && ! -f $entry/RESTORED ]] && ((count+=1))
+    done
+    if (( ! count )); then say 'No quarantined MP3s remain in this pass.'; return 0; fi
+    penalty_restore_media "$pass" list || return 1
+    if (( count > 1 )); then
+        prompt choice 'File number, A for all, or Enter to go back: ' || return
+        case ${choice,,} in
+            a) choice=all;;
+            '') return 0;;
+            *) [[ $choice =~ ^[1-9][0-9]{0,7}$ ]] || { warn 'Choose a listed file number.'; return 1; };;
+        esac
+    fi
+    confirm 'Return the selected MP3s to their original paths?' && penalty_restore_media "$pass" "$choice"
+}
+
+penalty_ftp_state() {
+    local unit=$1 props live startup
+    props=$(systemctl show -p ActiveState -p UnitFileState "$unit") || return 1
+    live=$(sed -n 's/^ActiveState=//p' <<< "$props")
+    startup=$(sed -n 's/^UnitFileState=//p' <<< "$props")
+    [[ $live =~ ^(active|inactive)$ && $startup =~ ^(enabled|enabled-runtime|disabled)$ ]] || return 1
+    printf '%s %s\n' "$live" "$startup"
+}
+
+penalty_record_ftp_post() {
+    local base=$1 unit=$2 current
+    current=$(penalty_ftp_state "$unit") || return 1
+    printf '%s\n' "$current" > "$base.post.tmp" && mv -T -- "$base.post.tmp" "$base.post"
+}
+
+penalty_disable_ftp() {
+    local unit=$1 active=$2 enabled=$3 definition=$4 base="$BATCH_DIR/ftp-$1" rc=0 digest
+    local -a scope=()
+    [[ $active == active || $active == inactive ]] || { warn "Transitional state on $unit; review manually."; return 2; }
+    digest=$(printf '%s' "$definition" | sha256sum) || return 1
+    printf '%s %s %s\n' "$active" "$enabled" "${digest%% *}" > "$base.before" || return 1
+    [[ $enabled != enabled-runtime ]] || scope=(--runtime)
+    run systemctl "${scope[@]}" disable --now "$unit" || rc=$?
+    penalty_record_ftp_post "$base" "$unit" || { warn "Review $unit manually using $base.before."; return 1; }
+    return "$rc"
+}
+
+penalty_restore_ftp() {
+    local pass=$1 base unit before_live before_start digest definition current live startup post rc=0
+    local -a scope
+    for base in "$pass"/ftp-*.before; do
+        [[ -f $base && ! -L $base ]] || continue
+        base=${base%.before}
+        [[ ! -f $base.restored ]] || continue
+        unit=${base##*/ftp-}
+        case $unit in
+            vsftpd.socket|proftpd.socket|vsftpd.service|proftpd.service|pure-ftpd.service|pure-ftpd-mysql.service|pure-ftpd-postgresql.service|pure-ftpd-ldap.service|inetutils-ftpd.service) ;;
+            *) warn "Unexpected FTP unit record: $unit"; rc=1; continue;;
+        esac
+        if ! read -r before_live before_start digest < "$base.before" ||
+           [[ ! $before_live =~ ^(active|inactive)$ || ! $before_start =~ ^(enabled|disabled|enabled-runtime)$ ]] ||
+           [[ ! -f $base.post ]] || ! IFS= read -r post < "$base.post"; then
+            warn "Incomplete record for $unit. Inspect $base.before."; rc=1; continue
+        fi
+        if ! definition=$(systemctl cat -- "$unit") ||
+           ! current=$(printf '%s' "$definition" | sha256sum) || [[ ${current%% *} != "$digest" ]] ||
+           ! current=$(penalty_ftp_state "$unit"); then
+            warn "Unit definition or state changed for $unit. Review manually."; rc=1; continue
+        fi
+        if [[ $current == "$before_live $before_start" ]]; then
+            touch -- "$base.restored" || rc=1
+            say "$unit already has its original state."; continue
+        fi
+        if [[ $current != "$post" ]]; then
+            warn "$unit changed after this pass. Current: $current. Recorded: $post."; rc=1; continue
+        fi
+        read -r live startup <<< "$current"
+        if [[ $startup != "$before_start" ]]; then
+            scope=(); [[ $before_start != enabled-runtime ]] || scope=(--runtime)
+            if [[ $startup != disabled || $before_start == disabled ]] ||
+               ! run systemctl "${scope[@]}" enable "$unit"; then
+                warn "Could not restore startup for $unit."; rc=1; continue
+            fi
+            penalty_record_ftp_post "$base" "$unit" || { rc=1; continue; }
+        fi
+        if [[ $live != "$before_live" ]]; then
+            if [[ $before_live != active ]] || ! run systemctl start "$unit"; then
+                warn "Could not restore running state for $unit."; rc=1; continue
+            fi
+        fi
+        if [[ $(penalty_ftp_state "$unit") == "$before_live $before_start" ]]; then
+            touch -- "$base.restored" || rc=1
+            say "Restored $unit ($before_live, $before_start)."
+        else
+            warn "Inspect the current state of $unit."; rc=1
+        fi
+    done
+    return "$rc"
+}
+
+# Keep verified binaries for an offline reinstall before removing these packages.
+penalty_save_packages() {
+    local pass=$1 inventory=$2
+    run python3 -I - "$pass" "$inventory" <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+
+def digest(path):
+    value = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            value.update(block)
+    return value.hexdigest()
+
+try:
+    import apt
+    cache = apt.Cache()
+    store = Path(sys.argv[1], "package-archives")
+    store.mkdir(mode=0o700, exist_ok=True)
+    rows = []
+    for row in Path(sys.argv[2]).read_text().splitlines():
+        name, source, _, _, _, _, version = row.split("|")
+        if not re.fullmatch(r"(?:freeciv|ettercap)(?:-[a-z0-9+.-]+)?(?::[a-z0-9-]+)?", name):
+            raise ValueError("unexpected binary package")
+        pkg = cache[name]
+        installed = pkg.installed
+        if not installed or installed.version != version or installed.source_name != source:
+            raise ValueError(f"{name} changed during inventory")
+        # python-apt uses the first origin to obtain both the binary and its hash.
+        origin = installed.origins[0]
+        mint = origin.origin.lower() == "linuxmint" and origin.codename in {"vanessa", "vera", "victoria", "virginia"}
+        ubuntu = origin.origin == "Ubuntu" and origin.codename == "jammy"
+        if not origin.trusted or not (ubuntu or mint) or not re.fullmatch("[0-9a-f]{64}", installed.sha256):
+            raise ValueError(f"{name}={version} has no authenticated Mint 21/Jammy archive")
+        expected = installed.sha256
+        target = store / (name + ".deb")
+        short_name = name.partition(":")[0]
+        cached = (path for path in Path("/var/cache/apt/archives").glob(short_name + "_*.deb")
+                  if not path.is_symlink() and path.is_file() and digest(path) == expected)
+        previous = next(cached, None)
+        if previous:
+            shutil.copyfile(previous, target)
+        else:
+            fetched = Path(installed.fetch_binary(str(store), allow_unauthenticated=False))
+            os.replace(fetched, target)
+        if digest(target) != expected:
+            raise ValueError(f"archived binary failed verification for {name}")
+        rows.append("|".join([name, version, "auto" if pkg.is_auto_installed else "manual", expected]))
+    (store / "packages.tmp").write_text("\n".join(rows) + "\n")
+    (store / "packages.tmp").replace(store / "packages.tsv")
+except Exception as exc:
+    raise SystemExit(f"Recovery archive unavailable; package removal skipped. {exc}")
+PY
+}
+
+penalty_package_states() {
+    dpkg-query -W -f='${binary:Package}|${db:Status-Status}|${db:Status-Want}|${Version}\n'
+}
+
+penalty_package_row() {
+    local db=$1 name=$2
+    awk -F '|' -v name="$name" '$1==name {print $2"|"$3"|"$4; found=1; exit} END {if (!found) print "absent||"}' <<< "$db"
+}
+
+penalty_record_package_post() {
+    local pass=$1 kind=$2 db name version mark digest row store="$1/package-archives"
+    db=$(penalty_package_states) || return 1
+    : > "$store/post.tmp" || return 1
+    while IFS='|' read -r name version mark digest; do
+        row=$(penalty_package_row "$db" "$name") || return 1
+        case ${row%%|*} in
+            absent|config-files|not-installed) printf '%s|%s\n' "$name" "$row" >> "$store/post.tmp" || return 1;;
+            installed) ;;
+            *) warn "Incomplete $kind for $name ($row); inspect dpkg manually.";;
+        esac
+    done < "$store/packages.tsv"
+    mv -T -- "$store/post.tmp" "$store/removed.tsv"
+}
+
+penalty_restore_packages() {
+    local store="$1/package-archives" db name version mark digest post current binary checksum
+    local -a archives=() automatic=() manual=() pending=()
+    [[ -s $store/removed.tsv ]] || { say 'No verified package removals recorded for this pass.'; return 0; }
+    db=$(penalty_package_states) || return 1
+    while IFS='|' read -r name version mark digest; do
+        [[ -z $name ]] && continue
+        [[ $name =~ ^(freeciv|ettercap)(-[a-z0-9+.-]+)?(:[a-z0-9-]+)?$ && $digest =~ ^[a-f0-9]{64}$ ]] || return 1
+        [[ ! -f $store/$name.restored ]] || continue
+        post=$(awk -F '|' -v p="$name" '$1==p {print $2"|"$3"|"$4; exit}' "$store/removed.tsv") || return 1
+        [[ -n $post ]] || continue
+        current=$(penalty_package_row "$db" "$name") || return 1
+        if [[ $current == "installed|install|$version" && ! -f $store/$name.restoring ]]; then
+            say "$name=$version is already installed."; continue
+        fi
+        if [[ $current != "$post" && !( $current == "installed|install|$version" && -f $store/$name.restoring ) ]]; then
+            warn "$name changed after cleanup ($current); review package state before recovery."; return 1
+        fi
+        if [[ $current == "$post" ]]; then
+            binary="$store/$name.deb"
+            if [[ ! -f $binary || -L $binary ]] || ! checksum=$(sha256sum -- "$binary") || [[ ${checksum%% *} != "$digest" ]]; then
+                warn "Archive for $name=$version failed verification. Reinstall that version from a trusted source."; return 1
+            fi
+            archives+=("$binary")
+        fi
+        case $mark in
+            auto) automatic+=("$name");;
+            manual) manual+=("$name");;
+            *) return 1;;
+        esac
+        pending+=("$name")
+    done < "$store/packages.tsv"
+    if (( ${#archives[@]} )); then
+        run env DEBIAN_FRONTEND=noninteractive dpkg --no-act --install "${archives[@]}" || return 1
+        for name in "${pending[@]}"; do touch -- "$store/$name.restoring" || return 1; done
+        run env DEBIAN_FRONTEND=noninteractive dpkg --force-confold --install "${archives[@]}" || {
+            warn 'Inspect dpkg --audit and the archived binaries before retrying.'; return 1
+        }
+    fi
+    db=$(penalty_package_states) || return 1
+    while IFS='|' read -r name version mark digest; do
+        [[ -f $store/$name.restoring && ! -f $store/$name.restored ]] || continue
+        [[ $(penalty_package_row "$db" "$name") == "installed|install|$version" ]] || {
+            warn "Reinstallation of $name=$version did not verify."; return 1
+        }
+    done < "$store/packages.tsv"
+    if (( ${#automatic[@]} )); then run apt-mark auto "${automatic[@]}" || return 1; fi
+    if (( ${#manual[@]} )); then run apt-mark manual "${manual[@]}" || return 1; fi
+    for name in "${pending[@]}"; do mv -T -- "$store/$name.restoring" "$store/$name.restored" || return 1; done
+    say "Restored ${#pending[@]} package(s) to their recorded versions and APT marks."
+}
+
+penalty_cleanup_menu() {
+    local pass=$1
+    while :; do
+        say ''
+        say 'Cleanup recovery   M  MP3 files   F  FTP units   T  Removed packages   B  Back'
+        key 'Choose: ' || return
+        case $KEY in
+            m) penalty_choose_media "$pass";;
+            f) confirm 'Restore the previous running and startup states of affected FTP units?' && penalty_restore_ftp "$pass";;
+            t) confirm 'Reinstall this pass’s removed packages from verified saved binaries?' && penalty_restore_packages "$pass";;
+            b|q) return 0;;
+        esac
+    done
+}
+
 batch_cleanup_packages() {
     local inventory="$BATCH_DIR/software-inventory.tsv" plan="$BATCH_DIR/software-removal-plan.txt"
     local name source status wanted essential protected before_version
@@ -1273,7 +1619,13 @@ batch_cleanup_packages() {
         return 2
     fi
     run env DEBIAN_FRONTEND=noninteractive dpkg --no-act --remove "${targets[@]}" || return 1
-    run env DEBIAN_FRONTEND=noninteractive dpkg --remove "${targets[@]}" || return 1
+    penalty_save_packages "$BATCH_DIR" "$inventory" || {
+        warn 'Skipped removal because exact-version recovery archives could not be verified.'; return 2
+    }
+    local remove_rc=0
+    run env DEBIAN_FRONTEND=noninteractive dpkg --remove "${targets[@]}" || remove_rc=$?
+    penalty_record_package_post "$BATCH_DIR" removal || { warn 'Removal status unknown. Review the archived binaries.'; return 1; }
+    (( remove_rc == 0 )) || return 1
     # dpkg retains config-files records; packages without conffiles can disappear.
     local remaining
     remaining=$(dpkg-query -W -f='${binary:Package}|${db:Status-Status}\n') || return 1
@@ -1324,11 +1676,7 @@ batch_cleanup_ftp() {
             warn "Other units may be affected by stopping/disabling $unit. Review manually."
             result=2; continue
         fi
-        if [[ $enabled == enabled-runtime ]]; then
-            run systemctl --runtime disable --now "$unit" || return 1
-        else
-            run systemctl disable --now "$unit" || return 1
-        fi
+        penalty_disable_ftp "$unit" "$active" "$enabled" "$definition" || return $?
         after=$(systemctl show -p ActiveState -p UnitFileState "$unit") || return 1
         grep -Fxq 'ActiveState=inactive' <<< "$after" &&
             grep -Eq '^UnitFileState=(disabled|masked)$' <<< "$after" || {
@@ -1358,7 +1706,7 @@ batch_cleanup_media() {
     [[ ${ROUND_QUARANTINE_MP3:-0} == 1 ]] || return 2
     command -v python3 >/dev/null || { warn 'Python 3 is required for quarantine.'; return 2; }
     while IFS= read -r -d '' path; do
-        if quarantine_mp3_path "$path"; then ((moved+=1)); else ((failed+=1)); fi
+        if quarantine_mp3_path "$path" "$BATCH_DIR"; then ((moved+=1)); else ((failed+=1)); fi
     done < "$list"
     say "Quarantined $moved of $count file(s). Original paths are recorded in each quarantine directory."
     (( ! failed ))
@@ -1413,7 +1761,8 @@ batch_lightdm_guest_disabled() {
 }
 
 batch_lightdm_guest() {
-    local config normalized seat
+    local config normalized seat mode=batch-login
+    [[ ${ROUND_KEEP_AUTOLOGIN:-0} == 1 ]] && mode=guest-only
     command -v lightdm >/dev/null || { say 'LightDM is absent.'; return 2; }
     if [[ ! -r /etc/X11/default-display-manager ]] ||
         ! grep -Eq '/lightdm$' /etc/X11/default-display-manager; then
@@ -1423,30 +1772,81 @@ batch_lightdm_guest() {
     normalized=$(lightdm_normalize <<< "$config") &&
         lightdm_single_seat <<< "$normalized" || { say 'Custom LightDM seat configuration. Use D to review.'; return 2; }
     seat=$(lightdm_seat_values <<< "$normalized") || return 1
-    if grep -qx 'autologin-guest=true' <<< "$seat"; then
-        say 'Guest autologin is configured. Verify the README, then use D to change it.'; return 2
+    if [[ $mode == guest-only ]] && grep -qx 'autologin-guest=true' <<< "$seat"; then
+        say 'Round exception preserves guest automatic login.'; return 2
     fi
-    if batch_lightdm_guest_disabled "$seat"; then say 'LightDM guest sessions are disabled.'; return 0; fi
-    # Use the same candidate validation, atomic update and rollback as menu D.
-    lightdm_menu guest-only || return 1
+    if batch_lightdm_guest_disabled "$seat" &&
+       { [[ $mode == guest-only ]] || ! grep -Eq '^autologin-user=.+' <<< "$seat"; }; then
+        say 'Graphical login meets the selected policy.'; return 0
+    fi
+    lightdm_menu "$mode" || return 1
     config=$(env -u XDG_CONFIG_DIRS -u XDG_DATA_DIRS lightdm --show-config 2>&1) &&
         normalized=$(lightdm_normalize <<< "$config") &&
         lightdm_single_seat <<< "$normalized" &&
-        seat=$(lightdm_seat_values <<< "$normalized") && batch_lightdm_guest_disabled "$seat" || {
+        seat=$(lightdm_seat_values <<< "$normalized") && batch_lightdm_guest_disabled "$seat" &&
+        { [[ $mode == guest-only ]] || ! grep -Eq '^autologin-user=.+' <<< "$seat"; } || {
         warn 'Guest policy did not verify. Review the LightDM configuration under D.'
         return 2
     }
 }
 
-batch_has_external_listener() {
-    # ss -H -n -l -t -u: Netid State Recv-Q Send-Q LocalEndpoint PeerEndpoint.
-    # Treat any unrecognized local endpoint as externally reachable.
-    awk 'NF && $5 !~ /^127\.[0-9]+\.[0-9]+\.[0-9]+(%[^:]*)?:[0-9]+$/ && $5 !~ /^\[::1(%[^]]*)?\]:[0-9]+$/ {found=1}
-        END {exit !found}'
+# Select existing public service listeners using the kernel's executable path and
+# the package's system location. This runs only before tightening inbound policy.
+batch_detect_service_ports() {
+    local listeners
+    listeners=$(ss -H -lntup) || return 1
+    /usr/bin/python3 -I -c '
+import ipaddress
+import os
+import re
+import sys
+
+services = {
+    "/usr/sbin/sshd": {"tcp": None},
+    "/usr/sbin/apache2": {"tcp": {80, 443}},
+    "/usr/sbin/nginx": {"tcp": {80, 443}},
+    "/usr/sbin/smbd": {"tcp": {139, 445}},
+    "/usr/sbin/nmbd": {"udp": {137, 138}},
+    "/usr/sbin/cupsd": {"tcp": {631}},
+    "/usr/sbin/avahi-daemon": {"udp": {5353}},
+    "/usr/sbin/named": {"tcp": {53}, "udp": {53}},
+    "/usr/sbin/vsftpd": {"tcp": {21}},
+    "/usr/sbin/proftpd": {"tcp": {21}},
+    "/usr/sbin/pure-ftpd": {"tcp": {21}},
+}
+ports = set()
+for row in sys.stdin:
+    columns = row.split(None, 6)
+    if len(columns) < 6:
+        continue
+    protocol, endpoint = columns[0], columns[4]
+    host, _, port_text = endpoint.rpartition(":")
+    try:
+        port = int(port_text)
+        if host != "*" and ipaddress.ip_address(host.strip("[]").split("%")[0]).is_loopback:
+            continue
+    except ValueError:
+        continue
+    if not 1 <= port <= 65535:
+        continue
+    for pid in re.findall(r"\bpid=(\d+)\b", row):
+        try:
+            executable = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        rules = services.get(executable, {})
+        if protocol in rules and (rules[protocol] is None or port in rules[protocol]):
+            ports.add((port, protocol))
+            break
+    else:
+        print(f"No automatic inbound exemption for {port}/{protocol}. Add it under R if required.", file=sys.stderr)
+for port, protocol in sorted(ports):
+    print(f"{port}/{protocol}")
+' <<< "$listeners"
 }
 
 batch_ufw() {
-    local status sockets tool rules forwarding v6forwarding plan=${BATCH_UFW_PORTS:-} port
+    local status tool rules forwarding v6forwarding plan=${BATCH_UFW_PORTS:-} port
     local -a ports=()
     command -v ufw >/dev/null || { say 'UFW is absent. Install it under 8 if required.'; return 2; }
     status=$(ufw status) || return 1
@@ -1457,9 +1857,13 @@ batch_ufw() {
             if ! grep -Eq '^Default: allow \(incoming\)' <<< "$status"; then
                 warn 'Unrecognized UFW inbound policy. Review under 6.'; return 2
             fi
-            if [[ -z $plan || -n ${SSH_CONNECTION:-}${SSH_CLIENT:-} ]]; then
-                warn 'Inbound default is allow. From the VM console set required ports under R and rerun A.'
+            if [[ -n ${SSH_CONNECTION:-}${SSH_CLIENT:-} ]]; then
+                warn 'Inbound default is allow. Rerun A from the VM console to tighten the firewall.'
                 return 2
+            fi
+            if [[ -z $plan ]]; then
+                plan=$(batch_detect_service_ports) || return 1
+                plan=${plan//$'\n'/ }
             fi
             inbound_policy=permissive
         fi
@@ -1504,25 +1908,26 @@ batch_ufw() {
         fi
     done
     if [[ -z $plan ]]; then
-        sockets=$(ss -H -lntu) || return 1
-        if batch_has_external_listener <<< "$sockets"; then
-            say 'Network services are listening. Set required ports under R and rerun A, or configure UFW under 6.'
-            return 2
-        fi
-    elif [[ $plan != none ]]; then
+        plan=$(batch_detect_service_ports) || return 1
+        plan=${plan//$'\n'/ }
+        say "Detected inbound exemptions: ${plan:-none}."
+    fi
+    if [[ -n $plan && $plan != none ]]; then
         [[ $plan != *$'\n'* ]] || { warn 'Specify UFW ports on one line.'; return 1; }
         read -r -a ports <<< "$plan"
         (( ${#ports[@]} )) || { warn 'Empty UFW port list. Use none for a confirmed workstation-only image.'; return 1; }
         for port in "${ports[@]}"; do valid_port "$port" || { warn "Invalid approved UFW port: $port"; return 1; }; done
     fi
-    if ! grep -Eq '^DEFAULT_OUTPUT_POLICY="ACCEPT"$' /etc/default/ufw ||
-       ! grep -Eq '^DEFAULT_INPUT_POLICY="(DROP|REJECT)"$' /etc/default/ufw; then
-        say 'Nonstandard firewall defaults. Review the intended policy under 6.'; return 2
+    if ! grep -Eq '^DEFAULT_INPUT_POLICY="(ACCEPT|DROP|REJECT)"$' /etc/default/ufw; then
+        say 'Unrecognized inbound UFW policy. Review it under 6.'; return 2
     fi
     backup /etc/ufw && backup /etc/default/ufw || return 1
     for port in "${ports[@]}"; do
         run ufw allow "$port" || { warn 'One or more rules may already be saved. Review under 6.'; return 1; }
     done
+    if grep -Fxq 'DEFAULT_INPUT_POLICY="ACCEPT"' /etc/default/ufw; then
+        run ufw default deny incoming || return 1
+    fi
     run ufw --force enable || { warn 'Activation failed. Verify UFW state and saved rules under 6.'; return 1; }
     status=$(ufw status) || return 1
     grep -qx 'Status: active' <<< "$status" || { warn 'UFW activation did not verify.'; return 1; }
@@ -1542,25 +1947,1510 @@ batch_firewall_logging() {
 
 batch_network() {
     batch_step 'SSH empty passwords (global policy)' batch_ssh_empty_passwords
-    batch_step 'Mint guest sessions (LightDM)' batch_lightdm_guest
+    batch_step 'Guest sessions and automatic graphical login (LightDM)' batch_lightdm_guest
     batch_step 'Firewall (UFW)' batch_ufw
     batch_step 'Firewall logging' batch_firewall_logging
 }
 
 # Round-specific decisions persist only while this menu is open.
+batch_temp_permissions() {
+    local path uid mode
+    for path in /tmp /var/tmp; do
+        if [[ -L $path || ! -d $path ]]; then warn "Review unusual shared directory $path."; return 2; fi
+        read -r uid mode < <(stat -c '%u %a' -- "$path") || return 1
+        if [[ $uid != 0 ]]; then warn "Review the non-root owner of $path."; return 2; fi
+        if (( (8#$mode & 0002) && !(8#$mode & 01000) )); then
+            run chmod +t -- "$path" || return 1
+            mode=$(stat -c %a -- "$path") && (( 8#$mode & 01000 )) || return 1
+        fi
+    done
+}
+
+batch_file_evidence() {
+    local path rc=0
+    # Limit inventory to executable search paths, service definitions and web roots.
+    # Keep filenames escaped and never execute or print the contents of a suspect file.
+    for path in /usr/local/bin /usr/local/sbin /etc/systemd/system /etc/cron.d /var/www; do
+        [[ -d $path && ! -L $path ]] || continue
+        find -P "$path" -xdev \( -type f -o -type d \) \( -perm /0022 -o -perm /6000 -o -nouser -o -nogroup \) -ls || rc=1
+    done
+    say 'Package integrity check for installed critical tools (configuration edits can be legitimate):'
+    local -a packages=()
+    for path in sudo openssh-server openssh-client login passwd libpam-modules; do
+        if [[ $(dpkg-query -W -f='${db:Status-Status}' -- "$path" 2>/dev/null) == installed ]]; then packages+=("$path"); fi
+    done
+    if (( ${#packages[@]} )); then dpkg --verify "${packages[@]}" || rc=1; fi
+    return "$rc"
+}
+
+# Record uptime independently from the recovery engine. A later outage is a lead
+# for the operator; the snapshot alone cannot establish what caused it.
+mint_service_baseline() {
+    local dest=$1
+    systemctl --no-pager --no-legend --plain --type=service --state=active list-units 2>/dev/null |
+        awk '$1 ~ /^[a-zA-Z0-9@_.:-]+\.service$/ {print $1}' > "$dest"
+}
+
+penalty_service_changes() {
+    local pass=$1 active missing
+    [[ -s $pass/services-before.txt ]] || return 0
+    active=$(mint_service_baseline /dev/stdout) || return 0
+    missing=$(comm -23 <(sort -u "$pass/services-before.txt") <(sort -u <<< "$active")) || return 0
+    if [[ -n $missing ]]; then
+        say 'Previously active services currently stopped (includes intentional shutdowns):'
+        printf '%s\n' "$missing" | sed 's/^/    /'
+        say 'For an FTP shutdown, choose C then F. For other required services, match the service to a task below.'
+    fi
+}
+
+batch_ssh_transport() {
+    local target=/etc/ssh/sshd_config before candidate effective root_policy
+    command -v sshd >/dev/null || { say 'OpenSSH server is absent.'; return 0; }
+    [[ ${ROUND_KEEP_SSH_TRANSPORT:-0} != 1 ]] || { say 'Kept current root and forwarding policy under R.'; return 0; }
+    role_prepare "$target" || return $?
+    role_ssh_validate "$target" && effective=$(sshd -T -f "$target") || return 1
+    root_policy=$(awk '$1=="permitrootlogin"{print $2}' <<< "$effective")
+    case $root_policy in yes|no|forced-commands-only|prohibit-password|without-password) ;;
+        *) warn 'Unknown effective root SSH policy.'; return 2;;
+    esac
+    {
+        [[ $root_policy != yes ]] || printf '%s\n' 'PermitRootLogin prohibit-password'
+        grep -Fxq 'x11forwarding no' <<< "$effective" || printf '%s\n' 'X11Forwarding no'
+        grep -Fxq 'allowtcpforwarding no' <<< "$effective" || printf '%s\n' 'AllowTcpForwarding no'
+        cat -- "$before"
+    } > "$candidate" || return 1
+    role_ssh_validate "$candidate" && effective=$(sshd -T -f "$candidate") || return 1
+    grep -Eq '^permitrootlogin (no|forced-commands-only|prohibit-password|without-password)$' <<< "$effective" &&
+        grep -Fxq 'x11forwarding no' <<< "$effective" && grep -Fxq 'allowtcpforwarding no' <<< "$effective" || return 1
+    role_commit "$target" "$before" "$candidate" ssh.service role_ssh_validate
+}
+
+batch_etc_permissions() {
+    local path=$1 owner mode
+    case $path in /etc|/etc/apt|/etc/apt/sources.list.d|/etc/apt/preferences.d) ;; *) return 1;; esac
+    [[ -e $path || -L $path ]] || return 0
+    [[ -d $path && ! -L $path ]] || { warn "Review the configuration directory $path."; return 2; }
+    read -r owner mode < <(stat -c '%u %a' -- "$path") || return 1
+    [[ $owner == 0 ]] || { warn "Review the owner of $path."; return 2; }
+    if (( 8#$mode & 0022 )); then
+        run chmod go-w -- "$path" || return 1
+        mode=$(stat -c %a -- "$path") && (( !(8#$mode & 0022) )) || return 1
+    fi
+    return 0
+}
+
+# A configuration may live on a symlinked or shared directory. A privileged
+# write is appropriate here only when every directory is a private writer boundary.
+mint_root_config_directory() {
+    local dir=$1 owner mode metadata
+    while [[ $dir != / ]]; do
+        [[ -d $dir && ! -L $dir ]] || return 1
+        metadata=$(stat -c '%u %a' -- "$dir") || return 1
+        read -r owner mode <<< "$metadata"
+        [[ $owner == 0 ]] && (( (8#$mode & 0022) == 0 )) || return 1
+        dir=${dir%/*}
+        [[ -n $dir ]] || dir=/
+    done
+}
+
+# Accept an existing helper file only if its text and ownership match.
+mint_owned_policy() {
+    local path=$1 content=$2 mode=$3
+    mint_root_config_directory "${path%/*}" || return 1
+    [[ -f $path && ! -L $path ]] &&
+        [[ $(stat -c '%u:%g:%a:%h' -- "$path") == "0:0:$mode:1" ]] &&
+        cmp -s -- "$path" <(printf '%s\n' "$content")
+}
+
+batch_core_limits() {
+    local target=/etc/security/limits.d/97-cyberpatriot-core.conf
+    local content=$'# CyberPatriot login-session core limits\n* hard core 0\nroot hard core 0'
+    mint_root_config_directory "${target%/*}" || { warn 'Review the PAM limits directory and its ownership.'; return 2; }
+    if [[ -e $target || -L $target ]]; then
+        mint_owned_policy "$target" "$content" 644 || { warn "Review existing policy $target."; return 2; }
+    else
+        install_hardening_dropin "$target" "$content" || return 1
+        mint_owned_policy "$target" "$content" 644 || return 1
+    fi
+    say 'Installed zero hard core-size limits for new PAM sessions that load pam_limits. Existing sessions and application-specific overrides require separate review.'
+}
+
+batch_sudo_audit() {
+    local target=/etc/sudoers.d/99-cyberpatriot-audit staged validation
+    local content=$'# CyberPatriot sudo command auditing\nDefaults use_pty,log_allowed,log_denied'
+    command -v visudo >/dev/null || { say 'sudo policy tools unavailable.'; return 2; }
+    mint_root_config_directory /etc/sudoers.d || { warn 'Review sudoers.d ownership, mode and location.'; return 2; }
+    validation=$(visudo -c) || { warn 'Existing sudoers configuration fails validation.'; return 2; }
+    if [[ -e $target || -L $target ]]; then
+        mint_owned_policy "$target" "$content" 440 &&
+            grep -Fxq "$target: parsed OK" <<< "$validation" || {
+                warn "Existing sudo drop-in is different or is not included: $target"; return 2
+            }
+        say 'sudoers includes the command auditing policy.'
+        return 0
+    fi
+    if ! grep -Eq '^[[:space:]]*([@#]includedir)[[:space:]]+"?/etc/sudoers\.d/?"?[[:space:]]*($|#)' /etc/sudoers; then
+        warn 'Custom sudoers include layout. Review this policy in visudo.'
+        return 2
+    fi
+    # Dot-containing staging names are ignored by sudo's includedir directive.
+    staged=$(mktemp /etc/sudoers.d/.cyberpatriot-audit.XXXXXXXX) || return 1
+    if ! printf '%s\n' "$content" > "$staged" || ! chmod 0440 "$staged" ||
+       ! visudo -cf "$staged" || ! backup "$target" || ! run ln -- "$staged" "$target"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+    rm -f -- "$staged" || return 1
+    if ! validation=$(visudo -c) || ! grep -Fxq "$target: parsed OK" <<< "$validation"; then
+        if mint_owned_policy "$target" "$content" 440; then
+            run rm -- "$target" && visudo -c || warn 'Rollback validation failed. Review sudoers from the console.'
+        fi
+        warn 'Combined sudo policy did not verify.'
+        return 1
+    fi
+    say 'sudoers accepted the PTY and allowed/denied command logging defaults.'
+}
+
+batch_network_kernel() {
+    local target=/etc/sysctl.d/97-cyberpatriot-network.conf syncookies=1 key value current
+    local content saved expected i
+    local -a keys=(net.ipv4.tcp_syncookies net.ipv4.icmp_ignore_bogus_error_responses
+        net.ipv4.conf.all.accept_source_route net.ipv4.conf.default.accept_source_route)
+    local -a previous=() values=()
+    mint_root_config_directory /etc/sysctl.d || { warn 'Review the sysctl policy directory.'; return 2; }
+    for key in "${keys[@]}"; do
+        current=$(sysctl -n "$key") || { warn "IPv4 control is unavailable: $key"; return 2; }
+        [[ $current =~ ^[012]$ ]] || { warn "Unexpected value for $key."; return 2; }
+        previous+=("$current")
+    done
+    if [[ -e $target || -L $target ]]; then
+        [[ ! -L $target && -f $target ]] || { warn "Unexpected policy at $target."; return 2; }
+        # Reconstruct the two permitted versions before touching runtime state.
+        saved=$(sed -n 's/^net\.ipv4\.tcp_syncookies=\([12]\)$/\1/p' "$target")
+        [[ $saved =~ ^[12]$ ]] || { warn "Review custom sysctl file $target."; return 2; }
+        printf -v expected '# CyberPatriot IPv4 policy\n%s=%s\n%s=1\n%s=0\n%s=0' "${keys[0]}" "$saved" "${keys[@]:1}"
+        mint_owned_policy "$target" "$expected" 644 || { warn "Existing sysctl policy differs: $target"; return 2; }
+        syncookies=$saved
+    fi
+    [[ ${previous[0]} != 2 ]] || syncookies=2
+    values=("$syncookies" 1 0 0)
+    content='# CyberPatriot IPv4 policy'
+    for i in "${!keys[@]}"; do
+        content+=$'\n'"${keys[i]}=${values[i]}"
+    done
+    for i in "${!keys[@]}"; do
+        key=${keys[i]}; value=${values[i]}
+        if [[ ${previous[i]} != "$value" ]]; then
+            run sysctl -q -w "$key=$value" || { warn "Could not set $key. Use P to review partial changes."; return 1; }
+        fi
+        [[ $(sysctl -n "$key") == "$value" ]] || { warn "Runtime verification failed for $key."; return 1; }
+    done
+    if ! mint_owned_policy "$target" "$content" 644; then
+        install_hardening_dropin "$target" "$content" || return 1
+        mint_owned_policy "$target" "$content" 644 || return 1
+    fi
+    say 'Verified SYN cookies, bogus ICMP error handling, and rejection of IPv4 source routing.'
+}
+
+batch_system_config_modes() {
+    local path metadata owner links mode reviewed=0
+    local -a paths=(/etc/fstab /etc/hosts /etc/hosts.allow /etc/hosts.deny
+        /etc/ssh/sshd_config /etc/rsyslog.conf /etc/audit/auditd.conf)
+    for path in "${paths[@]}"; do
+        [[ -e $path || -L $path ]] || continue
+        if ! mint_root_config_directory "${path%/*}" || [[ -L $path || ! -f $path ]]; then
+            warn "Unusual config path: $path"; reviewed=1; continue
+        fi
+        metadata=$(stat -c '%u %h %a' -- "$path") || return 1
+        read -r owner links mode <<< "$metadata"
+        if [[ $owner != 0 || $links != 1 ]]; then
+            warn "Manual ownership/link review: $path"; reviewed=1; continue
+        fi
+        if (( 8#$mode & 0022 )); then
+            run chmod go-w -- "$path" || return 1
+            mode=$(stat -c %a -- "$path") || return 1
+            (( (8#$mode & 0022) == 0 )) || return 1
+        fi
+    done
+    if (( reviewed )); then warn 'Review the exceptional paths in this step log.'; return 2; fi
+    say 'Checked write access on installed network, mount, SSH and logging configuration files.'
+}
+
+batch_extra_os() {
+    batch_step 'Limit core dumps in new login sessions' batch_core_limits
+    batch_step 'Require a sudo PTY and log command decisions' batch_sudo_audit
+    batch_step 'IPv4 source routing, SYN cookies and ICMP errors' batch_network_kernel
+    batch_step 'Protect system configuration from unprivileged writes' batch_system_config_modes
+}
+
+# Each application is optional. Stage changes separately and reload only running services.
+role_prepare() {
+    local target=$1
+    [[ -f $target && ! -L $target ]] && [[ $(realpath -e -- "$target") == "$target" ]] ||
+        { warn "Review nonstandard configuration path $target."; return 2; }
+    before=$(mktemp "$STATE/service-before-XXXXXXXX") && cp -p -- "$target" "$before" &&
+        candidate=$(mktemp "$STATE/service-proposed-XXXXXXXX") || return 1
+}
+
+role_commit() {
+    local target=$1 before=$2 candidate=$3 unit=$4 validator=$5 state reload=0
+    cmp -s -- "$target" "$before" || { warn "Concurrent edit detected in $target."; return 1; }
+    cmp -s -- "$before" "$candidate" && { say "$target is already configured."; return 0; }
+    state=$(systemctl show -p ActiveState --value "$unit") || return 1
+    case $state in
+        active)
+            [[ $(systemctl show -p CanReload --value "$unit") == yes ]] ||
+                { warn "$unit has no supported reload. Review manually."; return 2; }
+            ;;
+        inactive|failed) ;;
+        *) warn "$unit is in transition. Retry later."; return 2 ;;
+    esac
+    atomic_config_install "$candidate" "$target" || return 1
+    if "$validator" "$target"; then
+        if [[ $state != active ]]; then say "Validated $target for next start."; return 0; fi
+        reload=1
+        if run systemctl reload "$unit" && systemctl is-active --quiet "$unit"; then
+            say "Validated $target and reloaded $unit."; return 0
+        fi
+    fi
+    warn "Change failed. Restoring $target from $before."
+    if ! cmp -s -- "$target" "$candidate"; then
+        warn "Configuration changed concurrently; recover manually from $before."
+    elif ! atomic_config_install "$before" "$target" || ! "$validator" "$target"; then
+        warn "Restore failed; inspect $before at the console."
+    elif [[ $reload == 1 ]]; then
+        if systemctl is-active --quiet "$unit"; then
+            run systemctl reload "$unit" || warn "$unit needs a manual reload after restoration."
+        else
+            run systemctl start "$unit" || warn "$unit needs a manual start after restoration."
+        fi
+    fi
+    return 1
+}
+
+role_ssh_validate() { sshd -t -f "$1"; }
+
+batch_ssh_auth_limits() {
+    local target=/etc/ssh/sshd_config before candidate effective max ignore
+    command -v sshd >/dev/null || { say 'OpenSSH server is absent.'; return 0; }
+    role_prepare "$target" || return $?
+    role_ssh_validate "$target" && effective=$(sshd -T -f "$target") || return 1
+    max=$(awk '$1=="maxauthtries"{print $2}' <<<"$effective")
+    ignore=$(awk '$1=="ignorerhosts"{print $2}' <<<"$effective")
+    [[ $max =~ ^[0-9]+$ && -n $ignore ]] || { warn 'Cannot read effective SSH settings.'; return 2; }
+    {
+        if (( 10#$max > 4 )); then printf '%s\n' 'MaxAuthTries 4'; fi
+        if [[ $ignore != yes ]]; then printf '%s\n' 'IgnoreRhosts yes'; fi
+        cat -- "$before"
+    } >"$candidate" || return 1
+    role_ssh_validate "$candidate" && effective=$(sshd -T -f "$candidate") || return 1
+    max=$(awk '$1=="maxauthtries"{print $2}' <<<"$effective")
+    [[ $max =~ ^[0-9]+$ ]] && (( 10#$max <= 4 )) &&
+        grep -qx 'ignorerhosts yes' <<<"$effective" || { warn 'Candidate SSH settings are ineffective.'; return 1; }
+    role_commit "$target" "$before" "$candidate" ssh.service role_ssh_validate
+}
+
+role_apache_validate() { apache2ctl configtest; }
+
+batch_apache_disclosure() {
+    local target=/etc/apache2/conf-available/security.conf enabled=/etc/apache2/conf-enabled/security.conf before candidate
+    command -v apache2ctl >/dev/null || { say 'Apache HTTP server is absent.'; return 0; }
+    [[ $(realpath -e -- "$enabled" 2>/dev/null) == "$target" ]] ||
+        { warn 'The packaged Apache security configuration is not enabled. Review its custom layout.'; return 2; }
+    role_prepare "$target" || return $?
+    role_apache_validate && apache2ctl -t -c 'ServerTokens Prod' -c 'ServerSignature Off' || return 1
+    # Preserve site-specific and conditional context. Change only top-level directives.
+    awk '
+        /^[[:space:]]*<\// {depth--}
+        depth==0 && tolower($1)=="servertokens" {print "ServerTokens Prod"; tokens=1; next}
+        depth==0 && tolower($1)=="serversignature" {print "ServerSignature Off"; signature=1; next}
+        /^[[:space:]]*<[^\/!]/ {depth++}
+        {print}
+        END {if(depth!=0) exit 2; if(!tokens) print "ServerTokens Prod"; if(!signature) print "ServerSignature Off"}
+    ' "$before" >"$candidate" || { warn 'Review custom Apache section layout.'; return 2; }
+    role_commit "$target" "$before" "$candidate" apache2.service role_apache_validate
+}
+
+batch_apache_indexes() {
+    local target=/etc/apache2/apache2.conf before candidate includes status
+    command -v apache2ctl >/dev/null || { say 'Apache HTTP server is absent.'; return 0; }
+    [[ ${ROUND_KEEP_WEB_INDEX:-0} != 1 ]] || { say 'Round settings preserve directory browsing.'; return 0; }
+    role_prepare "$target" || return $?
+    includes=$(apache2ctl -t -D DUMP_INCLUDES) || return 1
+    grep -Fqx "  (*) $target" <<<"$includes" ||
+        { warn 'Apache uses a custom primary configuration. Review its directory settings.'; return 2; }
+    python3 -I - "$before" "$candidate" <<'PY'
+import re, sys
+from pathlib import Path
+
+source, dest = map(Path, sys.argv[1:])
+data = source.read_bytes().splitlines(keepends=True)
+scope = re.compile(rb"""\s*<(?i:Directory)\s+(?:/var/www/?|"/var/www/?"|'/var/www/?')\s*>\s*""")
+matches = [i for i, line in enumerate(data) if scope.fullmatch(line)]
+def review(reason):
+    print("Review Apache directory browsing: " + reason, file=sys.stderr)
+    sys.exit(2)
+if len(matches) != 1:
+    review("expected one /var/www directory block.")
+start = matches[0]
+# Recognize the packaged top-level block. Virtual hosts and conditional/nested sections
+# may deliberately differ, so leave those contexts intact.
+depth = 0
+for line in data[:start]:
+    s = line.strip()
+    if s.startswith(b"</"):
+        depth -= 1
+    elif s.startswith(b"<"):
+        depth += 1
+if depth:
+    review("the /var/www block is nested.")
+options = []
+for end in range(start + 1, len(data)):
+    line = data[end].strip()
+    if re.fullmatch(rb"</directory\s*>", line, flags=re.I):
+        break
+    if line.startswith(b"#"):
+        continue
+    if line.startswith(b"<") or line.endswith(b"\\") or re.match(rb"include(?:optional)?\s", line, re.I):
+        review("this /var/www block contains a nested or included configuration.")
+    if re.match(rb"options\s", line, re.I):
+        options.append(end)
+else:
+    review("the /var/www block has no closing tag.")
+# An Options directive containing only a "-" modifier merges with the enclosing
+# settings. Append it after existing Options so every unrelated option survives.
+flags = data[options[-1]].lower().split()[1:] if options else []
+disabled = flags == [b"-indexes"] or (
+    flags and all(not word.startswith((b"+", b"-")) for word in flags)
+    and b"all" not in flags and b"indexes" not in flags
+)
+if not disabled:
+    ending = b"\r\n" if data[end].endswith(b"\r\n") else b"\n"
+    data.insert(end, b"    Options -Indexes" + ending)
+dest.write_bytes(b"".join(data))
+PY
+    status=$?
+    (( status == 0 )) || return "$status"
+    apache2ctl -t -f "$candidate" || return 1
+    role_commit "$target" "$before" "$candidate" apache2.service role_apache_validate
+}
+
+role_samba_validate() { testparm -s "$1" >/dev/null; }
+
+batch_samba_protocol() {
+    local target=/etc/samba/smb.conf before candidate minimum maximum role
+    command -v smbd >/dev/null || { say 'Samba server is absent.'; return 0; }
+    [[ ${ROUND_KEEP_SMB1:-0} != 1 ]] || { say 'Round settings preserve the existing SMB protocol range.'; return 0; }
+    command -v testparm >/dev/null || { warn 'Samba validation tool is absent.'; return 2; }
+    role_prepare "$target" || return $?
+    role_samba_validate "$target" || return 1
+    minimum=$(testparm -s --parameter-name='server min protocol' "$target" 2>/dev/null) || return 1
+    case ${minimum^^} in CORE|COREPLUS|LANMAN1|LANMAN2|NT1) ;; SMB2*|SMB3*) say "Server minimum protocol is $minimum."; return 0;; *) warn "Review unknown protocol $minimum."; return 2;; esac
+    maximum=$(testparm -s --parameter-name='server max protocol' "$target" 2>/dev/null) || return 1
+    case ${maximum^^} in DEFAULT|SMB2*|SMB3*) ;; *) warn "SMB maximum $maximum requires manual review."; return 2;; esac
+    role=$(testparm -s --parameter-name='server role' "$target" 2>/dev/null) || return 1
+    [[ ${role,,} != *'domain controller'* ]] || { warn 'Review domain controller protocol settings manually.'; return 2; }
+    awk '
+        /^[[:space:]]*\[/ {
+            if(global) print "\tserver min protocol = SMB2_02"
+            global=(tolower($0) ~ /^[[:space:]]*\[global\][[:space:]]*([#;].*)?$/)
+            if(global) sections++
+        }
+        global && tolower($0) ~ /^[[:space:]]*(server[[:space:]]+)?min[[:space:]]+protocol[[:space:]]*=/ {next}
+        {print}
+        END {if(global) print "\tserver min protocol = SMB2_02"; if(sections!=1) exit 2}
+    ' "$before" >"$candidate" || { warn 'Review nonstandard Samba global configuration.'; return 2; }
+    role_samba_validate "$candidate" && [[ $(testparm -s --parameter-name='server min protocol' "$candidate" 2>/dev/null) == SMB2_02 ]] ||
+        { warn 'Samba candidate failed effective protocol validation.'; return 1; }
+    role_commit "$target" "$before" "$candidate" smbd.service role_samba_validate
+}
+
+role_vsftpd_validate() {
+    # vsftpd reads configuration before parsing trailing -o options. A final, deliberately
+    # unknown setting proves the native parser reached the end, without starting a listener.
+    python3 -I - "$1" "$(command -v vsftpd)" <<'PY'
+import socket, subprocess, sys
+marker = "cp_end_of_config_validation"
+args = [sys.argv[2], sys.argv[1], "-olisten=NO", "-olisten_ipv6=NO", "-o" + marker + "=YES"]
+reader, control = socket.socketpair()
+with reader, control:
+    with subprocess.Popen(args, stdin=control, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        control.close()
+        try:
+            stdout, stderr = proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            sys.exit("vsftpd did not finish configuration validation.")
+        reader.settimeout(2)
+        message = reader.recv(8192) + stdout + stderr
+        expected = ("unrecognised variable in config file: " + marker).encode()
+        if proc.returncode != 2 or message.strip() != b"500 OOPS: " + expected:
+            sys.exit("vsftpd did not validate this configuration: " + repr(message[:200]))
+PY
+}
+
+batch_vsftpd_anonymous() {
+    local target=/etc/vsftpd.conf before candidate
+    command -v vsftpd >/dev/null || { say 'vsftpd is absent.'; return 0; }
+    if [[ ${ROUND_STOP_FTP:-0} == 1 || ${ROUND_KEEP_ANON_FTP:-0} == 1 ]]; then
+        say 'Round settings skip the anonymous FTP restriction.'; return 0
+    fi
+    role_prepare "$target" || return $?
+    role_vsftpd_validate "$before" || return 1
+    awk '/^anonymous_enable=/{print "anonymous_enable=NO";seen=1;next} {print} END {if(!seen) print "anonymous_enable=NO"}' "$before" >"$candidate" || return 1
+    role_vsftpd_validate "$candidate" || return 1
+    role_commit "$target" "$before" "$candidate" vsftpd.service role_vsftpd_validate
+}
+
+batch_firefox_protection() {
+    local target=/etc/firefox/policies/policies.json packaged=/usr/lib/firefox/distribution/policies.json before candidate
+    [[ -x /usr/lib/firefox/firefox || -x /usr/lib/firefox/firefox-bin ]] || { say 'Native Mint Firefox is absent.'; return 0; }
+    if [[ -e $packaged || -L $packaged ]]; then
+        [[ $(realpath -m -- "$packaged") == "$target" ]] || { warn 'Review existing distribution-managed Firefox policies.'; return 2; }
+    fi
+    [[ $(realpath -m -- "$target") == "$target" && ! -L $target && ( ! -e $target || -f $target ) ]] ||
+        { warn 'Review custom Firefox policy path.'; return 2; }
+    before=$(mktemp "$STATE/firefox-before-XXXXXXXX") && candidate=$(mktemp "$STATE/firefox-proposed-XXXXXXXX") || return 1
+    if [[ -f $target ]]; then cp -p -- "$target" "$before" || return 1; else printf '%s\n' '{}' >"$before" || return 1; fi
+    python3 -I - "$before" "$candidate" <<'PY' || { warn 'Firefox policies could not be merged safely.'; return 2; }
+import json, sys
+def unique(items):
+    values = {}
+    for name, value in items:
+        if name in values:
+            raise ValueError("Duplicate Firefox policy: " + name)
+        values[name] = value
+    return values
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    doc = json.load(f, object_pairs_hook=unique)
+policies = doc.setdefault("policies", {})
+prefs = policies.setdefault("Preferences", {})
+if not isinstance(prefs, dict):
+    raise ValueError("Preferences must be an object")
+changed = False
+for category in ("malware", "phishing", "downloads"):
+    key = "browser.safebrowsing." + category + ".enabled"
+    current = prefs.get(key)
+    if isinstance(current, dict) and current.get("Value") is True and current.get("Status") == "locked":
+        continue
+    prefs[key] = {"Value": True, "Status": "locked"}
+    changed = True
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    if changed:
+        json.dump(doc, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    else:
+        with open(sys.argv[1], encoding="utf-8") as source:
+            f.write(source.read())
+PY
+    if [[ -f $target ]]; then
+        cmp -s -- "$target" "$before" || { warn 'Firefox policies changed concurrently.'; return 1; }
+        cmp -s -- "$target" "$candidate" && { say 'Firefox Safe Browsing policies are already set.'; return 0; }
+        atomic_config_install "$candidate" "$target" || return 1
+    else
+        install_hardening_dropin "$target" "$(cat -- "$candidate")" || return 1
+    fi
+    cmp -s -- "$target" "$candidate" || { warn 'Could not verify installed Firefox policies.'; return 1; }
+    say 'Phishing, malware and download protection policies take effect on Firefox restart.'
+}
+
+batch_roles() {
+    batch_step 'SSH authentication attempt limits and rhosts policy' batch_ssh_auth_limits
+    batch_step 'Apache server version and signature exposure' batch_apache_disclosure
+    batch_step 'Apache directory browsing under /var/www' batch_apache_indexes
+    batch_step 'Samba minimum protocol' batch_samba_protocol
+    batch_step 'Anonymous access on retained vsftpd servers' batch_vsftpd_anonymous
+    batch_step 'Firefox phishing and malware protection' batch_firefox_protection
+}
+
+# Pass records are private to root. Each task owns a fixed set of files and
+# live settings. Keep both sides so a failed validation can be rolled forward.
+penalty_engine() {
+    /usr/bin/python3 -I - "$@" <<'PY'
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+BASE = Path('/var/backups')
+FIREWALL = ('batch_ufw', 'batch_firewall_logging')
+CONFIG_SERVICES = {
+    'batch_ssh_empty_passwords':'ssh.service', 'batch_ssh_auth_limits':'ssh.service',
+    'batch_ssh_transport':'ssh.service','batch_apache_disclosure':'apache2.service',
+    'batch_apache_indexes':'apache2.service', 'batch_samba_protocol':'smbd.service',
+    'batch_vsftpd_anonymous':'vsftpd.service', 'batch_journal':'systemd-journald.service',
+}
+# UFW loads these live settings from its packaged sysctl.conf on activation.
+UFW_KEYS = ('net.ipv4.conf.all.accept_redirects net.ipv4.conf.default.accept_redirects '
+            'net.ipv6.conf.all.accept_redirects net.ipv6.conf.default.accept_redirects '
+            'net.ipv4.icmp_echo_ignore_broadcasts net.ipv4.icmp_ignore_bogus_error_responses '
+            'net.ipv4.icmp_echo_ignore_all net.ipv4.conf.all.log_martians '
+            'net.ipv4.conf.default.log_martians').split()
+os.umask(0o077)
+os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
+os.environ.pop('XDG_CONFIG_DIRS', None)
+os.environ.pop('XDG_DATA_DIRS', None)
+
+def reject(message):
+    raise ValueError(message)
+
+def run(*cmd, check=True):
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, errors='replace', timeout=90, stdin=subprocess.DEVNULL)
+    if check and result.returncode:
+        reject(' '.join(map(str, cmd)) + ' failed: ' + result.stderr.strip()[:300])
+    return result.stdout.strip()
+
+def privdir(path):
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077:
+        reject('Recovery directory is not root-private: ' + str(path))
+
+def protected_parents(path):
+    for parent in reversed(path.parents):
+        try:
+            st = parent.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            reject('Unsafe parent of a recovery path: ' + str(parent))
+
+def passdir(value):
+    p = Path(value)
+    if (p.parent.parent != BASE or not re.fullmatch(r'cyberpatriot-[A-Za-z0-9]{8}', p.parent.name)
+            or not re.fullmatch(r'pass-[A-Za-z0-9]{8}', p.name)):
+        reject('Invalid pass directory.')
+    protected_parents(p)
+    privdir(p.parent)
+    privdir(p)
+    return p
+
+def rules(action, extra):
+    ssh = '/etc/ssh/sshd_config'
+    fw = '/etc/default/ufw /etc/ufw/ufw.conf /etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/before.rules /etc/ufw/before6.rules /etc/ufw/after.rules /etc/ufw/after6.rules'
+    table = {
+        'batch_disallow_blank_passwords': ('Local PAM authentication', '/etc/pam.d/common-auth'),
+        'batch_password_quality': ('Password quality', '/etc/pam.d/common-password /etc/security/pwquality.conf'),
+        'batch_aging_defaults': ('Password aging defaults', '/etc/login.defs'),
+        'batch_kernel_defaults': ('Kernel protections', '/etc/sysctl.d/90-cyberpatriot-batch.conf'),
+        'batch_network_kernel': ('Network kernel protections', '/etc/sysctl.d/97-cyberpatriot-network.conf'),
+        'batch_journal': ('Persistent journal', '/etc/systemd/journald.conf.d/90-cyberpatriot-storage.conf'),
+        'batch_apparmor': ('AppArmor service', ''),
+        'batch_legacy_unit': ('Legacy service ' + ' '.join(extra), ''),
+        'batch_installed_logger': ('Logging service ' + ' '.join(extra), ''),
+        'batch_account_permissions': ('Account database permissions', ''),
+        'batch_etc_permissions': ('Configuration directory permissions ' + ' '.join(extra), ''),
+        'batch_temp_permissions': ('Shared temporary directory permissions', ''),
+        'batch_cron_permissions': ('Cron permissions', ''),
+        'batch_system_config_modes': ('System file permissions', ''),
+        'batch_ssh_empty_passwords': ('SSH blank-password policy', ssh),
+        'batch_ssh_auth_limits': ('SSH authentication limits', ssh),
+        'batch_ssh_transport': ('SSH root and forwarding policy', ssh),
+        'batch_lightdm_guest': ('LightDM sign-in policy', '/etc/lightdm/lightdm.conf'),
+        'batch_ufw': ('Firewall rules and activation', fw),
+        'batch_firewall_logging': ('Firewall logging', fw),
+        'batch_sudo_audit': ('Sudo audit policy', '/etc/sudoers.d/99-cyberpatriot-audit'),
+        'batch_core_limits': ('Core dump limits', '/etc/security/limits.d/97-cyberpatriot-core.conf'),
+        'batch_apache_indexes': ('Apache directory listings', '/etc/apache2/apache2.conf'),
+        'batch_apache_disclosure': ('Apache disclosure settings', '/etc/apache2/conf-available/security.conf'),
+        'batch_samba_protocol': ('Samba protocol policy', '/etc/samba/smb.conf'),
+        'batch_vsftpd_anonymous': ('FTP anonymous access', '/etc/vsftpd.conf'),
+        'batch_firefox_protection': ('Firefox policy', '/etc/firefox/policies/policies.json'),
+        'batch_apt_periodic': ('Automatic package checks', '/etc/apt/apt.conf.d/99zz-cyberpatriot-periodic'),
+        'batch_cinnamon_lock': ('Cinnamon screen lock', '/etc/dconf/profile/user /etc/dconf/db/local.d/90-cyberpatriot-lock /etc/dconf/db/local'),
+    }
+    if action not in table:
+        return None
+    if action == 'batch_installed_logger':
+        if extra not in (['auditd.service'], ['rsyslog.service']):
+            reject('Unsupported logging unit.')
+    elif action == 'batch_etc_permissions':
+        allowed = ('/etc','/etc/apt','/etc/apt/sources.list.d','/etc/apt/preferences.d')
+        if len(extra) != 1 or extra[0] not in allowed:
+            reject('Unsupported configuration directory.')
+    elif action == 'batch_legacy_unit':
+        allowed = ('telnet.socket telnet.service telnetd.socket telnetd.service inetutils-telnetd.socket '
+                   'inetutils-telnetd.service rexec.socket rexec.service rlogin.socket rlogin.service '
+                   'rsh.socket rsh.service tftp.socket tftp.service tftpd-hpa.service atftpd.service').split()
+        if len(extra) != 1 or extra[0] not in allowed:
+            reject('Unsupported legacy unit.')
+    elif extra:
+        reject('Unrecognized recovery task arguments.')
+    label, files = table[action]
+    paths = dict.fromkeys(files.split(), 'full')
+    if action == 'batch_account_permissions':
+        paths = dict.fromkeys(['/etc/' + name + suffix for name in ('passwd','group','shadow','gshadow')
+                               for suffix in ('','-')] + ['/etc/sudoers'], 'mode')
+    elif action == 'batch_etc_permissions':
+        paths = {extra[0]: 'mode'}
+    elif action == 'batch_temp_permissions':
+        paths = dict.fromkeys(('/tmp','/var/tmp'), 'mode')
+    elif action == 'batch_cron_permissions':
+        paths = dict.fromkeys(('/etc/crontab /etc/cron.d /etc/cron.hourly /etc/cron.daily '
+                              '/etc/cron.weekly /etc/cron.monthly').split(), 'mode')
+    elif action == 'batch_system_config_modes':
+        paths = dict.fromkeys(('/etc/fstab /etc/hosts /etc/hosts.allow /etc/hosts.deny /etc/ssh/sshd_config '
+                              '/etc/rsyslog.conf /etc/audit/auditd.conf').split(), 'mode')
+    keys = []
+    unit = None
+    if action in FIREWALL and shutil.which('ufw'):
+        keys = UFW_KEYS
+    if action == 'batch_network_kernel':
+        keys = ('net.ipv4.tcp_syncookies net.ipv4.icmp_ignore_bogus_error_responses '
+                'net.ipv4.conf.all.accept_source_route net.ipv4.conf.default.accept_source_route').split()
+    if action == 'batch_kernel_defaults':
+        keys = ('kernel.randomize_va_space kernel.kptr_restrict fs.suid_dumpable fs.protected_hardlinks '
+                'fs.protected_symlinks net.ipv4.icmp_echo_ignore_broadcasts kernel.yama.ptrace_scope '
+                'fs.protected_fifos fs.protected_regular').split()
+    if action == 'batch_apparmor':
+        unit = 'apparmor.service'
+    elif action in ('batch_installed_logger','batch_legacy_unit'):
+        unit = extra[0]
+    return label, paths, keys, unit
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(131072), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+def filestate(path, kind):
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return {'type':'absent'}
+    if stat.S_ISREG(st.st_mode):
+        ty = 'file'
+    elif kind == 'mode' and stat.S_ISDIR(st.st_mode):
+        ty = 'directory'
+    else:
+        return {'type':'unsupported'}
+    state = dict(type=ty, uid=st.st_uid, gid=st.st_gid, mode=stat.S_IMODE(st.st_mode))
+    if ty == 'file':
+        state['sha256'] = digest(path)
+    attrs = {name: base64.b64encode(os.getxattr(path, name)).decode()
+             for name in os.listxattr(path)}
+    state['xattrs'] = attrs
+    return state
+
+def copy(src, dst):
+    run('cp', '--preserve=all', '--', str(src), str(dst))
+
+def dconf_sources():
+    root = Path('/etc/dconf/db/local.d')
+    files = {}
+    protected_parents(root / '.')
+    if not root.exists():
+        return files
+    if root.is_symlink() or not root.is_dir():
+        reject('Unexpected dconf source directory.')
+    for directory, dirs, names in os.walk(root):
+        for child in dirs:
+            if (Path(directory)/child).is_symlink():
+                reject('Symlinked dconf source directory.')
+        for child in names:
+            path = Path(directory)/child
+            if path == root/'90-cyberpatriot-lock':
+                continue
+            protected_parents(path)
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                reject('Untrusted dconf input: ' + str(path))
+            files[str(path.relative_to(root))] = digest(path)
+    return files
+
+def ufw_inputs():
+    default = Path('/etc/default/ufw')
+    policy = Path('/etc/ufw/sysctl.conf')
+    if not default.is_file():
+        return None
+    for entry in default.read_text().splitlines():
+        if not re.match(r'^\s*IPT_SYSCTL\s*=', entry):
+            continue
+        assignment = entry.split('=', 1)[1].split('#',1)[0].strip().strip('"').strip("'")
+        if assignment not in ('', str(policy)):
+            reject('Custom UFW sysctl source; review firewall manually.')
+    if not policy.exists():
+        return None
+    protected_parents(policy)
+    if policy.is_symlink() or not policy.is_file():
+        reject('Unexpected UFW sysctl configuration.')
+    for line in policy.read_text().splitlines():
+        entry = line.split('#',1)[0].split(';',1)[0].strip()
+        if entry:
+            key, separator, value = entry.partition('=')
+            if not separator or key.strip().replace('/','.') not in UFW_KEYS or not value.strip().isdigit():
+                reject('Custom UFW sysctl setting; review firewall manually.')
+    return digest(policy)
+
+def live_sysctl(key):
+    path = Path('/proc/sys', *key.split('.'))
+    value = path.read_text().strip() if path.exists() else None
+    if value is not None and not re.fullmatch(r'[0-9]+', value):
+        reject('Unsupported sysctl value for ' + key)
+    return value
+
+def snapshot(action, spec, directory=None, phase=None):
+    _, paths, keys, unit = spec
+    out = {}
+    for index, (name, kind) in enumerate(paths.items()):
+        path = Path(name)
+        protected_parents(path)
+        current = filestate(path, kind)
+        if current['type'] == 'unsupported' and kind == 'full':
+            reject('Unexpected configuration file type: ' + name)
+        if directory and kind == 'full' and current['type'] == 'file':
+            if path.stat().st_nlink != 1:
+                reject('Review multiply linked configuration: ' + name)
+            dest = directory / (phase + '-' + str(index))
+            copy(path, dest)
+            if filestate(dest, kind) != current:
+                reject('Could not verify snapshot of ' + name)
+        out[name] = current
+    for key in keys:
+        out[key] = live_sysctl(key)
+    if action in CONFIG_SERVICES:
+        out['service-active'] = (run('systemctl','is-active',CONFIG_SERVICES[action],check=False)
+                                 if shutil.which('systemctl') else None)
+    if unit:
+        if action == 'batch_legacy_unit':
+            definition = run('systemctl', 'cat', '--no-pager', unit, check=False)
+            out['unit-definition'] = hashlib.sha256(definition.encode()).hexdigest()
+        out['unit-enabled'] = run('systemctl', 'is-enabled', unit, check=False)
+        out['unit-active'] = run('systemctl', 'is-active', unit, check=False)
+        if phase == 'before' and run('systemctl','show','-p','LoadState','--value',unit,check=False) == 'loaded':
+            if out['unit-enabled'] in ('enabled','disabled') and out['unit-active'] not in ('active','inactive'):
+                reject('Unstable or custom runtime state for ' + unit)
+            if not out['unit-enabled'] or not out['unit-active']:
+                reject('Could not capture service state for ' + unit)
+    if action == 'batch_cinnamon_lock':
+        out['dconf-sibling-inputs'] = dconf_sources()
+    if action in FIREWALL:
+        out['ufw-sysctl-input'] = ufw_inputs() if shutil.which('ufw') else None
+        out['ufw'] = run('ufw', 'status', 'verbose') if shutil.which('ufw') else None
+    return out
+
+def jsonfile(path, obj):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as tmp:
+        json.dump(obj, tmp)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+
+def readjson(path):
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077:
+        reject('Unsafe pass manifest: ' + str(path))
+    return json.loads(path.read_text())
+
+def readstep(record):
+    privdir(record)
+    info = readjson(record / 'before.json')
+    spec = rules(info['task'], info['args'])
+    if not spec:
+        reject('Unrecognized task.')
+    before = info['state']
+    after = readjson(record / 'after.json')['state']
+    if before.keys() != after.keys():
+        reject('Incomplete recovery manifest.')
+    changed = [k for k in before if before[k] != after[k]]
+    return info['task'], spec, before, after, changed
+
+def setfile(path, value, kind, backup):
+    if value['type'] == 'absent':
+        if kind != 'full':
+            reject('Unexpected absent metadata target.')
+        path.unlink(missing_ok=True)
+        return
+    if kind == 'mode':
+        if value['type'] not in ('file','directory'):
+            reject('Unsupported metadata target: ' + str(path))
+        st = path.lstat()
+        if st.st_uid != value['uid'] or st.st_gid != value['gid']:
+            os.chown(path, value['uid'], value['gid'], follow_symlinks=False)
+        os.chmod(path, value['mode'])
+        # chmod may update an extended ACL, and chown can clear capabilities.
+        for name in set(os.listxattr(path)) | set(value['xattrs']):
+            if name in value['xattrs']:
+                desired = base64.b64decode(value['xattrs'][name])
+                if name not in os.listxattr(path) or os.getxattr(path, name) != desired:
+                    os.setxattr(path, name, desired)
+            else:
+                os.removexattr(path, name)
+        return
+    if value['type'] != 'file' or filestate(backup, kind) != value:
+        reject('Unverified backup for ' + str(path))
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.cp-restore-')
+    os.close(fd)
+    try:
+        copy(backup, tmp)
+        if filestate(Path(tmp), kind) != value:
+            reject('Temporary restore file failed verification.')
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+def apply(action, spec, rec, phase, state, opposite, changed):
+    _, paths, keys, unit = spec
+    for idx, (name, kind) in enumerate(paths.items()):
+        if name in changed:
+            current = filestate(Path(name), kind)
+            if current == state[name]:
+                continue
+            if current != opposite[name]:
+                reject('Configuration changed concurrently: ' + name)
+            setfile(Path(name), state[name], kind, rec / (phase + '-' + str(idx)))
+    if unit:
+        if 'unit-enabled' in changed:
+            verb = {'enabled':'enable', 'disabled':'disable'}[state['unit-enabled']]
+            run('systemctl', verb, unit)
+        if 'unit-active' in changed:
+            verb = {'active':'start', 'inactive':'stop'}[state['unit-active']]
+            run('systemctl', verb, unit)
+    if action in FIREWALL:
+        desired = state['ufw'].splitlines()[0]
+        if desired == 'Status: inactive':
+            run('ufw', '--force', 'disable')
+        else:
+            run('ufw', '--force', 'enable')
+            run('ufw', 'reload')
+    # Reloading UFW can overwrite values that previously differed from its
+    # stored policy. Reinstate the captured live values after firewall startup.
+    for key in keys:
+        if (key in changed or action in FIREWALL) and live_sysctl(key) != state[key]:
+            run('sysctl', '-q', '-w', key + '=' + state[key])
+    # Keep sessions alive. Validate service configuration before asking each
+    # running service to reload. LightDM takes effect at the next login.
+    checks = {
+        'batch_ssh_empty_passwords':['sshd','-t'], 'batch_ssh_auth_limits':['sshd','-t'],
+        'batch_ssh_transport':['sshd','-t'], 'batch_apache_disclosure':['apache2ctl','configtest'],
+        'batch_apache_indexes':['apache2ctl','configtest'], 'batch_samba_protocol':['testparm','-s']
+    }
+    if action in checks:
+        run(*checks[action])
+    if action in CONFIG_SERVICES and state['service-active'] == 'active':
+        svc = CONFIG_SERVICES[action]
+        currently_active = run('systemctl','is-active',svc,check=False) == 'active'
+        verb = 'reload' if currently_active else 'start'
+        if action == 'batch_journal' and currently_active:
+            verb = 'restart'
+        if action == 'batch_vsftpd_anonymous' and verb == 'reload':
+            if run('systemctl','show','-p','CanReload','--value',svc) != 'yes':
+                reject('Running vsftpd cannot reload from its unit.')
+        run('systemctl',verb,svc)
+        if run('systemctl','is-active',svc,check=False) != 'active':
+            reject(svc + ' did not return to active.')
+    if action == 'batch_sudo_audit' or '/etc/sudoers' in changed:
+        run('visudo', '-c')
+    if action == 'batch_lightdm_guest':
+        run('lightdm','--show-config')
+
+def restore(rec):
+    action,spec,before,after,changed = readstep(rec)
+    if not changed:
+        reject('This task recorded no changes.')
+    if (rec / 'restored').exists():
+        reject('This task was already restored.')
+    now = snapshot(action, spec)
+    if before.keys() != now.keys():
+        reject('Unexpected manifest keys.')
+    if action == 'batch_cinnamon_lock':
+        # local is compiled from every local.d input. An unrecompiled edit to
+        # another source also blocks replacing the shared database.
+        key = 'dconf-sibling-inputs'
+        if before[key] != after[key] or after[key] != now[key]:
+            reject('Other local.d source settings changed. Review the shared dconf database manually.')
+    guarded = set(after) if action in FIREWALL else set(changed)
+    if action in CONFIG_SERVICES:
+        guarded.add('service-active')
+    if action == 'batch_legacy_unit':
+        guarded.add('unit-definition')
+        if before['unit-definition'] != after['unit-definition']:
+            reject('Unit definition changed during this pass. Review manually.')
+    if action in FIREWALL and before['ufw-sysctl-input'] != after['ufw-sysctl-input']:
+        reject('The UFW sysctl source changed during the pass; review manually.')
+    conflicts = [key for key in guarded if after[key] != now[key]]
+    if conflicts:
+        reject('Changed again since this step: ' + ', '.join(conflicts) +
+               '. Restore later overlapping steps first, or review manually.')
+    if action in FIREWALL:
+        if os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_CLIENT'):
+            reject('Use the VM console for firewall recovery.')
+        for side in (before,after):
+            if not side['ufw'] or side['ufw'].splitlines()[0] not in ('Status: inactive','Status: active'):
+                reject('Unsupported UFW runtime state.')
+    for key, valid in [('unit-enabled',('enabled','disabled')), ('unit-active',('active','inactive'))]:
+        if key in changed and (before[key] not in valid or after[key] not in valid):
+            reject('Custom service state requires manual recovery.')
+    for key in spec[2]:
+        if key in changed and None in (before[key], after[key]):
+            reject('Kernel interface changed; review manually.')
+    for idx,(name,kind) in enumerate(spec[1].items()):
+        if name not in changed:
+            continue
+        for phase, side in [('before',before),('after',after)]:
+            item = side[name]
+            if item['type'] == 'unsupported' or (kind == 'mode' and item['type'] == 'absent'):
+                reject('Unexpected type: ' + name)
+            if kind == 'full' and item['type'] == 'file':
+                if filestate(rec / (phase + '-' + str(idx)), kind) != item:
+                    reject('Saved copy failed verification: ' + name)
+        if kind == 'mode':
+            if before[name].get('sha256') != after[name].get('sha256') or before[name]['type'] != after[name]['type']:
+                reject('File contents or type changed during metadata task: ' + name)
+    def apply_checked(phase, side):
+        apply(action, spec, rec, phase, side, after if phase == 'before' else before, changed)
+        actual = snapshot(action, spec)
+        failures = [key for key in guarded if actual[key] != side[key]]
+        if failures:
+            reject('Verification failed for ' + ', '.join(failures))
+    try:
+        apply_checked('before', before)
+    except Exception as e:
+        try:
+            apply_checked('after', after)
+        except Exception as e2:
+            reject(f'Restore failed ({e}). Returning to post-pass state also failed ({e2}). Check {rec}.')
+        reject(f'Restore failed ({e}). Verified the post-pass settings again.')
+    (rec/'restored').touch(exist_ok=False)
+    print('Restored and verified: ' + spec[0] + '.')
+
+def main(argv):
+    if os.geteuid() != 0:
+        reject('Penalty recovery requires root.')
+    op = argv[0]
+    if op == 'passes':
+        candidates = []
+        for p in BASE.glob('cyberpatriot-*/pass-*'):
+            try:
+                passdir(str(p))
+                # Older releases did not record per-step state.
+                if (p/'recovery').is_dir():
+                    privdir(p/'recovery')
+                    candidates.append(p)
+            except (OSError, ValueError):
+                continue
+        for p in sorted(candidates,key=lambda p:p.stat().st_mtime_ns,reverse=True):
+            print(p)
+        return
+    if op in ('before','after'):
+        _, raw, task, number, *args = argv
+        spec = rules(task,args)
+        if not spec:
+            return
+    else:
+        raw = argv[1]
+    p = passdir(raw)
+    root = p/'recovery'
+    if op == 'before':
+        root.mkdir(exist_ok=True)
+    privdir(root)
+    lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if op == 'list':
+        found = False
+        for rec in sorted(root.iterdir(),key=lambda r:int(r.name) if r.name.isdigit() else 0,reverse=True):
+            if not re.fullmatch('[1-9][0-9]{0,3}',rec.name):
+                continue
+            try:
+                task, spec, _, _, changes = readstep(rec)
+                if changes and not (rec/'restored').exists():
+                    print(f'  {rec.name:>2}  {spec[0]}')
+                    found = True
+            except (FileNotFoundError, ValueError, KeyError):
+                print(f'  --  Step {rec.name} has incomplete recovery data; inspect its log.')
+        if not found:
+            print('  No configuration tasks available to restore.')
+        return
+    if op == 'restore':
+        number = argv[2]
+    if not re.fullmatch('[1-9][0-9]{0,3}',number):
+        reject('Enter a listed task number.')
+    rec = root / number
+    if op == 'before':
+        rec.mkdir()
+        jsonfile(rec/'before.json',dict(task=task,args=args,state=snapshot(task,spec,rec,'before')))
+    elif op == 'after':
+        privdir(rec)
+        info = readjson(rec/'before.json')
+        if (rec/'after.json').exists() or task != info['task'] or args != info['args']:
+            reject('Recovery record is sealed or belongs to a different task.')
+        measured = snapshot(task,spec,rec,'after')
+        jsonfile(rec/'after.json',dict(state=measured))
+        if measured != info['state']:
+            print('RECORDED_CHANGE')
+    elif op == 'restore':
+        restore(rec)
+    else:
+        reject('Unknown recovery operation.')
+
+try:
+    main(sys.argv[1:])
+except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as exc:
+    print('Recovery: ' + str(exc), file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+penalty_before() { penalty_engine before "$@"; }
+penalty_after() { penalty_engine after "$@"; }
+penalty_restore() { penalty_engine restore "$@"; }
+
+penalty_menu() {
+    local paths choice pass i step
+    local -a available=()
+    paths=$(penalty_engine passes) || return 1
+    if [[ -z $paths ]]; then say 'No passes with recovery records yet. Run A first.'; return 0; fi
+    mapfile -t available <<< "$paths"
+    say 'Fix penalties | choose a pass'
+    for i in "${!available[@]}"; do
+        printf '  %d  %s  %s\n' "$((i+1))" "$(date -r "${available[i]}" '+%F %R')" "${available[i]##*/}"
+    done
+    prompt choice 'Pass [Enter = newest, B = back]: ' 1 || return 0
+    [[ ${choice,,} != b ]] || return 0
+    if [[ ! $choice =~ ^[1-9][0-9]{0,5}$ ]] || (( choice > ${#available[@]} )); then
+        warn 'Choose a listed pass.'; return 1
+    fi
+    pass=${available[choice-1]}
+    penalty_service_changes "$pass"
+    while :; do
+        say 'Restore one change | later steps appear first'
+        penalty_engine list "$pass" || return 1
+        say '  C   Packages, FTP services and quarantined files'
+        say '  B   Back'
+        say 'Package upgrades require manual version review. Check this pass report and scoring report after each repair.'
+        prompt step 'Task number, C or B: ' b || return 0
+        case ${step,,} in
+            b) return 0;;
+            c) penalty_cleanup_menu "$pass" || :;;
+            *) if [[ ! $step =~ ^[1-9][0-9]{0,3}$ ]]; then warn 'Choose a listed task.'; continue; fi
+               if confirm "Restore task $step to its pre-pass settings?"; then
+                   if penalty_restore "$pass" "$step"; then log "RESTORED $pass step $step"; fi
+               fi;;
+        esac
+    done
+}
+
+batch_apt_periodic() {
+    local target=/etc/apt/apt.conf.d/99zz-cyberpatriot-periodic marker='// CyberPatriot Mint periodic updates'
+    local candidate status
+    if [[ -L $target || ( -e $target && ! -f $target ) ]] ||
+       { [[ -e $target ]] && ! grep -Fxq "$marker" "$target"; }; then
+        warn "Unrecognized configuration at $target."; return 2
+    fi
+    candidate=$(mktemp "$STATE/apt-periodic-XXXXXXXX") || return 1
+    /usr/bin/python3 -I - "$marker" "$candidate" <<'PY' || return 2
+import pathlib
+import re
+import shutil
+import sys
+
+import apt_pkg
+apt_pkg.init_config()
+cfg = apt_pkg.config
+parts = pathlib.Path(cfg.find_dir("Dir::Etc::sourceparts"))
+sources = [pathlib.Path(cfg.find_file("Dir::Etc::sourcelist")), *parts.glob("*.list"), *parts.glob("*.sources")]
+unsafe = ("APT::Get::AllowUnauthenticated", "Acquire::AllowInsecureRepositories",
+          "Acquire::AllowWeakRepositories", "Acquire::AllowDowngradeToInsecureRepositories")
+if any(cfg.find_b(key, False) for key in unsafe):
+    sys.exit("APT authentication is bypassed. Review Software Sources before scheduling APT.")
+for path in sources:
+    if not path.exists():
+        continue
+    for line in path.read_text().splitlines():
+        text = line.partition("#")[0]
+        if re.search(r"\b(trusted|allow-insecure|allow-weak|allow-downgrade-to-insecure)\s*[:=]\s*(yes|true|on|1)\b", text, re.I):
+            sys.exit(f"Explicit signature bypass in {path}. Review Software Sources before scheduling APT.")
+
+lines = [sys.argv[1], 'APT::Periodic::Enable "1";']
+prefix = "APT::Periodic::"
+def daily(key):
+    interval = "always" if cfg.find(prefix + key) == "always" else "1"
+    lines.append(f'{prefix}{key} "{interval}";')
+daily("Update-Package-Lists")
+origins = set(cfg.value_list("Unattended-Upgrade::Allowed-Origins"))
+official = {"${distro_id}:${distro_codename}", "${distro_id}:${distro_codename}-security",
+            "${distro_id}ESMApps:${distro_codename}-apps-security", "${distro_id}ESM:${distro_codename}-infra-security",
+            "Ubuntu:jammy", "Ubuntu:jammy-security"}
+patterns = cfg.value_list("Unattended-Upgrade::Origins-Pattern")
+safe_upgrades = origins <= official and not patterns and not cfg.find_b("Unattended-Upgrade::Automatic-Reboot", False)
+if shutil.which("unattended-upgrade") and safe_upgrades:
+    daily("Unattended-Upgrade")
+    # A literal pocket works on Mint even when distro_id resolves to Linuxmint.
+    lines.append('Unattended-Upgrade::Allowed-Origins:: "Ubuntu:jammy-security";')
+elif (not cfg.find_b(prefix + "Enable", True) and cfg.find(prefix + "Unattended-Upgrade", "0") != "0"):
+    sys.exit("Enabling periodic APT would activate a custom unattended-upgrade policy. Review its origins and reboot setting.")
+else:
+    print("Scheduling index refresh only. Unattended-upgrades is absent or has a custom origin/reboot policy.")
+pathlib.Path(sys.argv[2]).write_text("\n".join(lines) + "\n")
+PY
+    if ! cmp -s "$candidate" "$target"; then
+        install_hardening_dropin "$target" "$(cat "$candidate")" || return 1
+    fi
+    status=$(apt-config shell enabled APT::Periodic::Enable refresh APT::Periodic::Update-Package-Lists upgrade APT::Periodic::Unattended-Upgrade) || return 1
+    if ! grep -Fxq "enabled='1'" <<< "$status" || ! grep -Eq "^refresh='(1|always)'$" <<< "$status" ||
+       { grep -q '^APT::Periodic::Unattended-Upgrade' "$candidate" && ! grep -Eq "^upgrade='(1|always)'$" <<< "$status"; }; then
+        warn 'A higher-priority APT configuration overrides periodic updates.'; return 2
+    fi
+    say 'Verified the periodic APT policy used by the system package scheduler.'
+}
+
+batch_cinnamon_lock() (
+    local profile=/etc/dconf/profile/user input=/etc/dconf/db/local.d target=db/local.d/90-cyberpatriot-lock
+    local db=/etc/dconf/db/local marker='# CyberPatriot Mint Cinnamon screen lock' work path schema key type observed timeout=300
+    local session=org.cinnamon.desktop.session saver=org.cinnamon.desktop.screensaver
+    target=/etc/dconf/$target
+    if ! command -v dconf >/dev/null || ! command -v gsettings >/dev/null; then
+        say 'Cinnamon dconf tools are absent.'; return 2
+    fi
+    for path in "$session:idle-delay:u" "$saver:lock-delay:u" "$saver:lock-enabled:b" "$saver:idle-activation-enabled:b"; do
+        IFS=: read -r schema key type <<< "$path"
+        [[ $(GSETTINGS_BACKEND=memory gsettings range "$schema" "$key" 2>/dev/null) == "type $type" ]] ||
+            { say 'Cinnamon screen-lock schemas are unavailable on this desktop.'; return 2; }
+    done
+    for path in /etc/dconf /etc/dconf/profile /etc/dconf/db "$input" "$target" "$profile" "$db"; do
+        if [[ -L $path || ( -e $path && ( ! -O $path || -n $(find "$path" -maxdepth 0 -perm /022 -print) ) ) ]]; then
+            warn "Untrusted dconf configuration path: $path"; return 2
+        fi
+    done
+    if [[ -e $input ]] && [[ ! -d $input || -n $(find "$input" \( ! -type d ! -type f -o ! -user root -o -perm /022 \) -print -quit) ]]; then
+        warn 'Custom or writable local dconf input. Review the desktop policy.'; return 2
+    fi
+    if [[ -e $target ]] && { [[ ! -f $target ]] || ! grep -Fxq "$marker" "$target"; }; then
+        warn "Unrecognized desktop policy at $target."; return 2
+    fi
+    if [[ -e $db ]] && { [[ ! -f $db || ! -d $input ]] || [[ -z $(find "$input" -maxdepth 1 -type f -print -quit) ]]; }; then
+        warn 'Existing compiled dconf database lacks its source files.'; return 2
+    fi
+    work=$(mktemp -d "$STATE/cinnamon-XXXXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    mkdir -p "$work/local.d" "$work/config" || return 1
+    if [[ -d $input ]]; then cp -a -- "$input/." "$work/local.d/" || return 1; fi
+    if [[ -f $profile ]]; then
+        cp -- "$profile" "$work/profile" || return 1
+    elif [[ -e $profile || -f /usr/share/dconf/profile/user || -f /usr/local/share/dconf/profile/user ]]; then
+        warn 'Custom dconf profile requires review.'; return 2
+    else
+        printf 'user-db:user\n' > "$work/profile" || return 1
+    fi
+    grep -Eq '^[[:space:]]*user-db:[A-Za-z0-9_-]+[[:space:]]*$' "$work/profile" ||
+        { warn 'Custom dconf profile lacks a standard user database.'; return 2; }
+    if ! grep -Eq '^[[:space:]]*system-db:local[[:space:]]*$' "$work/profile"; then
+        printf '\nsystem-db:local\n' >> "$work/profile" || return 1
+    fi
+    # Probe a private copy of the database. A blank XDG_CONFIG_HOME excludes root's preferences.
+    run dconf update "$work" || return 1
+    sed -E "s|^[[:space:]]*system-db:local[[:space:]]*\$|file-db:$work/local|" "$work/profile" > "$work/probe" || return 1
+    export XDG_CONFIG_HOME="$work/config" DCONF_PROFILE="$work/probe" GSETTINGS_BACKEND=dconf
+    observed=$(gsettings get "$session" idle-delay) || return 1
+    if [[ $observed =~ ^uint32\ ([0-9]+)$ ]]; then
+        if (( BASH_REMATCH[1] > 0 && BASH_REMATCH[1] < timeout )); then timeout=${BASH_REMATCH[1]}; fi
+    else warn 'Unexpected Cinnamon idle-delay setting.'; return 2; fi
+    printf '%s\n[org/cinnamon/desktop/session]\nidle-delay=uint32 %d\n\n[org/cinnamon/desktop/screensaver]\nidle-activation-enabled=true\nlock-enabled=true\nlock-delay=uint32 0\n' \
+        "$marker" "$timeout" > "$work/local.d/${target##*/}" || return 1
+    # Force an isolated rebuild even on filesystems with coarse timestamps.
+    rm -f -- "$work/local" || return 1
+    run dconf update "$work" || return 1
+    if [[ $(gsettings get "$session" idle-delay) != "uint32 $timeout" || $(gsettings get "$saver" lock-enabled) != true ||
+          $(gsettings get "$saver" idle-activation-enabled) != true || $(gsettings get "$saver" lock-delay) != 'uint32 0' ]]; then
+        warn 'Higher-priority dconf policy conflicts with the desktop lock defaults.'; return 2
+    fi
+    if ! cmp -s -- "$target" "$work/local.d/${target##*/}"; then
+        install_hardening_dropin "$target" "$(cat "$work/local.d/${target##*/}")" || return 1
+    fi
+    if ! cmp -s -- "$db" "$work/local"; then
+        backup "$db" || return 1
+        local staged
+        staged=$(mktemp "/etc/dconf/db/.cyberpatriot-XXXXXXXX") || return 1
+        if ! install -m 0644 -- "$work/local" "$staged" || ! run mv -fT -- "$staged" "$db"; then
+            rm -f -- "$staged"; return 1
+        fi
+    fi
+    if ! cmp -s -- "$profile" "$work/profile"; then
+        if [[ -f $profile ]]; then batch_install_candidate "$work/profile" "$profile" || return 1
+        else install_hardening_dropin "$profile" "$(cat "$work/profile")" || return 1; fi
+    fi
+    export DCONF_PROFILE="$profile"
+    [[ $(gsettings get "$session" idle-delay) == "uint32 $timeout" && $(gsettings get "$saver" lock-enabled) == true &&
+       $(gsettings get "$saver" idle-activation-enabled) == true && $(gsettings get "$saver" lock-delay) == 'uint32 0' ]] || return 1
+    say "Verified Cinnamon defaults for next login: activate and lock within $timeout seconds of inactivity."
+)
+
+# Only individual native service/socket units can be restored independently.
+mint_legacy_units=(
+    telnet.socket telnetd.socket inetutils-telnetd.socket rexec.socket
+    rlogin.socket rsh.socket tftp.socket telnet.service telnetd.service
+    inetutils-telnetd.service rexec.service rlogin.service rsh.service
+    tftp.service tftpd-hpa.service atftpd.service
+)
+
+mint_legacy_enablement() {
+    # systemctl disable also removes custom enablement links. Only accept layouts
+    # that a normal systemctl enable can reconstruct without custom arguments.
+    python3 -I - "$@" <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+unit, name, state = sys.argv[1:]
+fragment = Path(name)
+expected, actual = set(), set()
+try:
+    if fragment.stat().st_size > 131072:
+        raise ValueError('oversized unit file')
+    section = ''
+    for line in fragment.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith(('#', ';')):
+            continue
+        if line.endswith('\\'):
+            raise ValueError('custom multiline unit')
+        if line.startswith('['):
+            section = line
+            continue
+        if section == '[Install]':
+            directive, sep, value = line.partition('=')
+            if directive.strip() not in ('WantedBy', 'RequiredBy') or not sep or not value.strip():
+                raise ValueError('custom install options')
+            suffix = '.wants' if directive.strip() == 'WantedBy' else '.requires'
+            for target in value.split():
+                if not re.fullmatch(r'[a-zA-Z0-9_.-]+\.target', target):
+                    raise ValueError('custom install target')
+                expected.add(Path('/etc/systemd/system') / (target + suffix) / unit)
+    if state == 'enabled' and not expected:
+        raise ValueError('no declared startup targets')
+    if state == 'disabled':
+        expected.clear()
+    remaining = 4096
+    for base in map(Path, ('/etc/systemd/system', '/run/systemd/system')):
+        if not base.exists():
+            continue
+        pending = [base]
+        while pending:
+            parent = pending.pop()
+            with os.scandir(parent) as entries:
+                for item in entries:
+                    remaining -= 1
+                    if remaining < 0:
+                        raise ValueError('large unit-link inventory')
+                    link = Path(item.path)
+                    if item.is_symlink():
+                        if link.resolve() == fragment:
+                            actual.add(link)
+                    elif item.is_dir(follow_symlinks=False):
+                        pending.append(link)
+    if actual != expected:
+        raise ValueError('custom startup links')
+except (OSError, RuntimeError, ValueError) as exc:
+    print(f'Unit enablement requires review: {exc}', file=sys.stderr)
+    sys.exit(2)
+PY
+}
+
+batch_legacy_unit() {
+    local unit=$1 props fragment raw state live dependencies after
+    in_list "$unit" "${mint_legacy_units[@]}" || return 1
+    if [[ ${ROUND_KEEP_LEGACY:-0} == 1 ]]; then say 'Kept by the README setting.'; return 0; fi
+    props=$(systemctl show -p LoadState -p Id -p FragmentPath -p ActiveState -p UnitFileState \
+        -p DropInPaths -p ConsistsOf -p BoundBy -p RequiredBy -p PropagatesStopTo "$unit") || return 2
+    state=$(sed -n 's/^UnitFileState=//p' <<< "$props")
+    live=$(sed -n 's/^ActiveState=//p' <<< "$props")
+    if [[ $live == inactive && ( $state == disabled || $state == masked ) ]]; then return 0; fi
+    grep -Fxq "Id=$unit" <<< "$props" && grep -Fxq 'LoadState=loaded' <<< "$props" &&
+      [[ $state =~ ^(enabled|disabled)$ && $live =~ ^(active|inactive)$ ]] || {
+        warn "Review nonstandard state on $unit."; return 2
+    }
+    raw=$(sed -n 's/^FragmentPath=//p' <<< "$props")
+    case $raw in "/lib/systemd/system/$unit"|"/usr/lib/systemd/system/$unit"|"/etc/systemd/system/$unit") ;;
+        *) warn "Review generated, transient or custom unit $unit."; return 2;;
+    esac
+    fragment=$(realpath -e -- "$raw") || return 2
+    if [[ ${fragment##*/} != "$unit" || ! -f $fragment || -L $raw ]] ||
+       ! mint_root_config_directory "${fragment%/*}" ||
+       [[ $(stat -c '%u:%h' -- "$fragment") != 0:1 ]] ||
+       (( 8#$(stat -c %a -- "$fragment") & 0022 )); then
+        warn "Review the native unit file for $unit."; return 2
+    fi
+    dependencies=$(sed -nE 's/^(DropInPaths|ConsistsOf|BoundBy|RequiredBy|PropagatesStopTo)=(.+)/\2/p' <<< "$props")
+    if [[ -n $dependencies ]]; then warn "$unit has overrides or dependent units. Review manually."; return 2; fi
+    mint_legacy_enablement "$unit" "$fragment" "$state" || return 2
+    if [[ $state == enabled ]]; then run systemctl disable --now "$unit" || return 1
+    elif [[ $live == active ]]; then run systemctl stop "$unit" || return 1; fi
+    after=$(systemctl show -p ActiveState -p UnitFileState "$unit") || return 1
+    grep -Fxq 'ActiveState=inactive' <<< "$after" && grep -Fxq 'UnitFileState=disabled' <<< "$after" || {
+        warn "The disabled, inactive state did not verify for $unit."; return 1
+    }
+    say "Disabled $unit. The P menu can restore its previous state."
+}
+
+batch_legacy_inventory() {
+    local unit props state manager=1 report=0 inventory="$BATCH_DIR/legacy-units.txt"
+    : > "$inventory" || return 1
+    if ! systemctl show --property=Version --value >/dev/null 2>&1; then
+        warn 'Systemd manager unavailable for native legacy unit checks.'; manager=0; report=2
+    fi
+    if (( manager )); then
+        for unit in "${mint_legacy_units[@]}"; do
+            props=$(systemctl show -p LoadState -p ActiveState -p UnitFileState "$unit") || {
+                [[ $props == *'LoadState=not-found'* ]] && continue
+                warn "Cannot inspect $unit."; report=2; continue
+            }
+            [[ $props != *'LoadState=not-found'* ]] || continue
+            state=$(sed -n 's/^UnitFileState=//p' <<< "$props")
+            if grep -Fxq 'ActiveState=inactive' <<< "$props" && [[ $state =~ ^(disabled|masked|static)$ ]]; then continue; fi
+            if [[ ${ROUND_KEEP_LEGACY:-0} == 1 ]]; then
+                say "README exception keeps $unit ($state)."
+            else
+                printf '%s\n' "$unit" >> "$inventory" || return 1
+            fi
+        done
+    fi
+    # inetd/xinetd multiplex several services. Inspect bounded, trusted regular
+    # configuration files and leave unrelated listeners and directives intact.
+    mint_legacy_inetd || report=2
+    return "$report"
+}
+
+mint_legacy_inetd() {
+    python3 -I - <<'PY'
+import itertools
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+names = set('telnet exec login shell rexec rlogin rsh tftp 23 512 513 514 69'.split())
+daemons = set('telnetd in.telnetd rexecd in.rexecd rlogind in.rlogind rshd in.rshd tftpd in.tftpd atftpd'.split())
+review = False
+
+def issue(path, message):
+    global review
+    print(f'{ascii(str(path))}: {message}')
+    review = True
+
+def trusted(path, directory=False):
+    st = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    return kind(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022
+
+def content(path):
+    if not trusted(path) or path.stat().st_size > 131072:
+        raise ValueError('unexpected ownership, permissions, type or size')
+    return path.read_text(errors='replace').splitlines()
+
+def inspect(path, kind):
+    if not path.exists() and not path.is_symlink():
+        return
+    try:
+        lines = content(path)
+    except (OSError, ValueError) as exc:
+        issue(path, str(exc))
+        return
+    if kind == 'inetd':
+        for n, line in enumerate(lines, 1):
+            fields = line.partition('#')[0].split()
+            if not fields:
+                continue
+            service = fields[0].rsplit(':', 1)[-1].lower()
+            if service in names or any(Path(tok).name.lower() in daemons for tok in fields[5:]):
+                issue(path, f'line {n}: uncommented legacy inetd listener')
+            elif fields[0] in ('include', '.include', 'includedir'):
+                issue(path, f'line {n}: inspect custom include')
+        return
+    service, start, block = '', 0, []
+    for n, line in enumerate(lines, 1):
+        line = line.partition('#')[0].strip()
+        if re.match(r'^(include|includedir)\s+', line) and line.split(maxsplit=1)[1].strip() != '/etc/xinetd.d':
+            issue(path, f'line {n}: inspect custom include')
+        match = re.match(r'^service\s+([^\s{]+)', line)
+        if match:
+            service, start, block = match.group(1).lower(), n, []
+        if service:
+            block.append(line)
+            if '}' in line:
+                text = '\n'.join(block)
+                server = re.findall(r'(?m)^\s*server\s*=\s*(\S+)', text)
+                if service in names or any(Path(s).name.lower() in daemons for s in server):
+                    if not re.search(r'(?mi)^\s*disable\s*=\s*yes\s*$', text):
+                        issue(path, f'line {start}: legacy xinetd service without explicit disable=yes')
+                service = ''
+    if service:
+        issue(path, f'line {start}: unclosed service definition')
+
+try:
+    if not trusted(Path('/etc'), directory=True):
+        raise ValueError('untrusted /etc')
+    inspect(Path('/etc/inetd.conf'), 'inetd')
+    inspect(Path('/etc/xinetd.conf'), 'xinetd')
+    for folder, kind in ((Path('/etc/inetd.d'), 'inetd'), (Path('/etc/xinetd.d'), 'xinetd')):
+        if not folder.exists() and not folder.is_symlink():
+            continue
+        if not trusted(folder, directory=True):
+            issue(folder, 'unexpected ownership, type or permissions')
+            continue
+        with os.scandir(folder) as directory:
+            items = list(itertools.islice(directory, 129))
+        if len(items) > 128:
+            issue(folder, 'more than 128 entries; inspected first 128')
+        for item in items[:128]:
+            if re.fullmatch(r'[A-Za-z0-9_-]+(?:\.conf)?', item.name):
+                inspect(folder / item.name, kind)
+except (OSError, ValueError) as exc:
+    issue('/etc', str(exc))
+if not review:
+    print('No matching entries found in the inspected inetd/xinetd configurations.')
+sys.exit(2 if review else 0)
+PY
+}
+
+batch_legacy_services() {
+    local unit
+    batch_step 'Legacy remote services and inetd listeners' batch_legacy_inventory
+    [[ -f $BATCH_DIR/legacy-units.txt && ! -L $BATCH_DIR/legacy-units.txt ]] || return 0
+    while IFS= read -r unit; do
+        in_list "$unit" "${mint_legacy_units[@]}" || continue
+        batch_step "Disable legacy $unit" batch_legacy_unit "$unit"
+    done < "$BATCH_DIR/legacy-units.txt"
+}
+
 round_settings() {
     local ports port
     local -a port_list=()
     while :; do
         say ''
-        say 'Round settings | choose only what this image README permits'
+        say 'Round exceptions | press a number to change its setting'
         printf '  1  Remove installed Ettercap and Freeciv APT packages   [%s]\n' "$(batch_toggle_label "$ROUND_REMOVE_SOFTWARE")"
         printf '  2  Stop and disable dedicated FTP services              [%s]\n' "$(batch_toggle_label "$ROUND_STOP_FTP")"
         printf '  3  Quarantine all MP3s under /home after forensics      [%s]\n' "$(batch_toggle_label "$ROUND_QUARANTINE_MP3")"
-        printf '  4  Required inbound ports                              [%s]\n' "${BATCH_UFW_PORTS:-detect conflicts}"
+        printf '  4  Required inbound ports                              [%s]\n' "${BATCH_UFW_PORTS:-detect common services}"
+        printf '  5  Keep legacy SMB1 compatibility                      [%s]\n' "$(batch_toggle_label "$ROUND_KEEP_SMB1")"
+        printf '  6  Keep anonymous login on a required FTP server        [%s]\n' "$(batch_toggle_label "$ROUND_KEEP_ANON_FTP")"
+        printf '  7  Keep existing graphical automatic login              [%s]\n' "$(batch_toggle_label "$ROUND_KEEP_AUTOLOGIN")"
+        printf '  8  Keep legacy remote login and TFTP services           [%s]\n' "$(batch_toggle_label "$ROUND_KEEP_LEGACY")"
+        printf '  9  Keep Apache directory listings under /var/www        [%s]\n' "$(batch_toggle_label "$ROUND_KEEP_WEB_INDEX")"
+        printf '  S  Keep SSH root and forwarding policy (e.g. tunnels)   [%s]\n' "$(batch_toggle_label "$ROUND_KEEP_SSH_TRANSPORT")"
         say '  B  Back to main menu'
         key 'Select: ' || return
         case $KEY in
+            s) ROUND_KEEP_SSH_TRANSPORT=$((1 - ROUND_KEEP_SSH_TRANSPORT));;
+            7) ROUND_KEEP_AUTOLOGIN=$((1 - ROUND_KEEP_AUTOLOGIN));;
+            8) ROUND_KEEP_LEGACY=$((1 - ROUND_KEEP_LEGACY));;
+            9) ROUND_KEEP_WEB_INDEX=$((1 - ROUND_KEEP_WEB_INDEX));;
+            5) ROUND_KEEP_SMB1=$((1 - ROUND_KEEP_SMB1));;
+            6) ROUND_KEEP_ANON_FTP=$((1 - ROUND_KEEP_ANON_FTP));;
             1) ROUND_REMOVE_SOFTWARE=$((1 - ROUND_REMOVE_SOFTWARE));;
             2) ROUND_STOP_FTP=$((1 - ROUND_STOP_FTP));;
             3) ROUND_QUARANTINE_MP3=$((1 - ROUND_QUARANTINE_MP3));;
@@ -1588,11 +3478,11 @@ round_settings() {
 }
 
 batch_toggle_label() {
-    if (( $1 )); then printf 'approved'; else printf 'review only'; fi
+    if (( $1 )); then printf 'on'; else printf 'off'; fi
 }
 
 batch_step() {
-    local label=$1 detail status result=0 reason=''
+    local label=$1 detail status result=0 reason='' recorded='' changed=no
     shift
     ((batch_number+=1))
     printf -v detail '%s/%02d.log' "$BATCH_DIR" "$batch_number"
@@ -1607,19 +3497,42 @@ batch_step() {
     fi
     # A batch action never borrows input from the menu. Its exit code and
     # diagnostic output are recorded before moving on to independent actions.
-    ( "$@" ) </dev/null >"$detail" 2>&1 || result=$?
+    if penalty_before "$BATCH_DIR" "$1" "$batch_number" "${@:2}" </dev/null >>"$detail" 2>&1; then
+        ( "$@" ) </dev/null >>"$detail" 2>&1 || result=$?
+        if ! recorded=$(penalty_after "$BATCH_DIR" "$1" "$batch_number" "${@:2}" </dev/null 2>>"$detail"); then
+            printf '%s\n' 'Could not finish the recovery record. Inspect the step log and backup before undoing.' >> "$detail"
+            result=1
+        fi
+    else
+        printf '%s\n' 'Recovery snapshot unavailable. Skipped this action.' >> "$detail"
+        result=1
+    fi
+    if [[ $recorded == RECORDED_CHANGE ]]; then
+        changed=yes
+    else
+        # Cleanup and package transactions have their own recovery records.
+        case $1 in
+            batch_cleanup_packages) [[ ! -s $BATCH_DIR/package-archives/removed.tsv ]] || changed=yes;;
+            batch_cleanup_ftp) compgen -G "$BATCH_DIR/ftp-*.post" >/dev/null && changed=yes;;
+            batch_cleanup_media) compgen -G "$BATCH_DIR/quarantine-*/file" >/dev/null && changed=yes;;
+            batch_update_packages) [[ $result != 0 || ! -s $BATCH_DIR/package-upgrades.tsv ]] || changed=yes;;
+        esac
+    fi
+    [[ $changed != yes ]] || ((batch_changed+=1))
     case $result in
         0) status=DONE; ((batch_done+=1));;
         2) status=REVIEW; ((batch_review+=1));;
         *) status=FAILED; ((batch_failed+=1));;
     esac
-    printf '%s\n' "$status"
+    if [[ $changed == yes && $status == DONE ]]; then printf 'CHANGED\n'
+    elif [[ $changed == yes ]]; then printf '%s (partial changes)\n' "$status"
+    else printf '%s\n' "$status"; fi
     if [[ $status != DONE ]]; then
         reason=$(tail -n 1 "$detail" | LC_ALL=C tr '\t\r' '  ' | cat -v | cut -c 1-220)
         [[ -z $reason ]] || printf '      %s\n' "$reason"
         printf '      Details: %s\n' "$detail"
     fi
-    printf '%s\t%s\t%s\t%s\n' "$status" "$label" "${detail##*/}" "$reason" >> "$BATCH_DIR/results.tsv" &&
+    printf '%s\t%s\t%s\t%s\t%s\n' "$status" "$label" "${detail##*/}" "$reason" "$changed" >> "$BATCH_DIR/results.tsv" &&
         log "$status $label (exit $result)" || { warn "Could not record final outcome: $label"; ((batch_failed+=1)); return 1; }
     return 0
 }
@@ -1653,19 +3566,33 @@ batch_audit() {
 }
 
 run_default_pass() {
-    local BATCH_DIR batch_done=0 batch_review=0 batch_failed=0 batch_number=0
+    local BATCH_DIR batch_done=0 batch_review=0 batch_failed=0 batch_number=0 batch_changed=0
     BATCH_DIR=$(mktemp -d "$STATE/pass-XXXXXXXX") || { warn 'Could not create the run report.'; return 1; }
-    printf 'Status\tTask\tLog\tReason\n' > "$BATCH_DIR/results.tsv" || return 1
+    printf 'Status\tTask\tLog\tReason\tChanged\n' > "$BATCH_DIR/results.tsv" || return 1
     log "Default pass: $BATCH_DIR; remove-software=$ROUND_REMOVE_SOFTWARE; stop-ftp=$ROUND_STOP_FTP; quarantine-mp3=$ROUND_QUARANTINE_MP3; UFW ports=${BATCH_UFW_PORTS:-auto}" || return 1
     say "Running Mint defaults. Logs: $BATCH_DIR"
     say 'Software updates run last and can restart services. Each step prints its result.'
+    mint_service_baseline "$BATCH_DIR/services-before.txt" || warn 'Service baseline unavailable. Check required services after this run.'
+    local policy_dir
+    for policy_dir in /etc /etc/apt /etc/apt/sources.list.d /etc/apt/preferences.d; do
+        batch_step "Protect $policy_dir permissions" batch_etc_permissions "$policy_dir"
+    done
     batch_os
+    batch_extra_os
+    batch_step 'Protect files in shared temporary directories' batch_temp_permissions
+    batch_step 'Daily package update checks' batch_apt_periodic
+    batch_step 'Cinnamon screen lock defaults' batch_cinnamon_lock
     batch_cleanup
+    batch_roles
+    batch_step 'Restrict root SSH passwords and TCP/X11 forwarding' batch_ssh_transport
+    batch_legacy_services
     batch_network
     batch_audit
+    batch_step 'Audit web roots, startup paths and critical packages' batch_file_evidence
     batch_apps
-    printf '\nDone: %d   Review: %d   Failed: %d\n' "$batch_done" "$batch_review" "$batch_failed"
+    printf '\nDone: %d   Review: %d   Failed: %d   Tasks with recorded changes: %d\n' "$batch_done" "$batch_review" "$batch_failed" "$batch_changed"
     say "Results: $BATCH_DIR/results.tsv"
+    say 'If a required feature stopped working, press P and choose its change from this pass.'
     if [[ -e /run/reboot-required ]]; then say 'A package requested a reboot. Schedule it after checking required services.'; fi
     (( batch_failed == 0 ))
 }
@@ -1675,23 +3602,18 @@ show_main_menu() {
 
 CyberPatriot | Linux Mint 21
 
-    A  Run default hardening now     R  Round settings
-       Applies local policy, networking, logging and software updates.
+    A  Apply all non-user defaults   P  Fix penalties / restore changes
+    R  Round exceptions & ports      3  Manage users
 
-  Review
-    3  Users                         1  System inventory
-    F  Find files
-
-  Hardening
-    2  Extra hardening               4  Password policy
-    5  SSH                           6  Firewall
-    7  Services                      8  Updates & packages
-    9  File permissions              D  Desktop login
-    K  Kernel settings               J  Logging & AppArmor
-
-    B  Backups                       Q  Quit
+    1  Inventory     2  Extra hardening    4  Passwords    5  SSH
+    6  Firewall      7  Services           8  Packages     9  Permissions
+    D  Desktop       F  Find files         K  Kernel       J  Logging
+    B  Backups       Q  Quit
 
 MENU
+    printf '  A defaults: FTP shutdown %s | Freeciv/Ettercap removal %s | MP3 quarantine %s\n' \
+        "$(batch_toggle_label "$ROUND_STOP_FTP")" "$(batch_toggle_label "$ROUND_REMOVE_SOFTWARE")" "$(batch_toggle_label "$ROUND_QUARANTINE_MP3")"
+    say '  Finish forensics first. Use R for required services, SSH tunnels, automatic login or custom ports.'
 }
 
 main() {
@@ -1700,7 +3622,8 @@ main() {
         case $arg in
             --help|-h)
                 say 'Usage: sudo bash cyberpatriot-mint21.sh'
-                say 'Press A to run default hardening. R sets optional README-specific cleanup and required ports.'
+                say 'A applies all non-user defaults immediately. R sets exceptions and required ports.'
+                say 'P restores individual changes from a saved pass. 3 opens user management.'
                 return 0
                 ;;
             *) warn "Unknown option: $arg"; return 2;;
@@ -1757,6 +3680,7 @@ main() {
         key 'Select: ' || break
         case $KEY in
             a) run_default_pass;;
+            p) penalty_menu;;
             r) round_settings;;
             1) audit_menu;;
             2) extra_hardening_menu;;
@@ -1775,7 +3699,7 @@ main() {
                 say "Backups: $STATE/backups | actions: $STATE/actions.log"
                 say 'Each backup item-* folder has path.txt and original (or ABSENT). These are first-seen originals per path.'
                 say 'SSH and LightDM also keep copies from immediately before each edit.'
-                say 'No automatic global restore. Restoring files does not undo packages, live firewall/kernel state or account side effects.'
+                say 'Press P to restore a specific change made by A. Package upgrade plans are saved in the pass report.'
                 ;;
             q) break;;
             *) say 'Choose one of the displayed keys.';;
@@ -2158,8 +4082,9 @@ lightdm_menu() {
     say 'Optional login-screen settings. Confirm the README does not require guest or automatic login.'
     say 'No graphical-session restart is performed. Changes take effect when LightDM next starts.'
     say 'Passwordless PAM rules and nopasswdlogin membership need separate review in the audit.'
-    if [[ ${1:-} == guest-only ]]; then
+    if [[ ${1:-} == guest-only || ${1:-} == batch-login ]]; then
         guest=1
+        [[ $1 == batch-login ]] && autologin=1
     else
         confirm 'Disable guest sessions?' && guest=1
         confirm 'Disable automatic user login?' && autologin=1
@@ -2234,7 +4159,7 @@ lightdm_menu() {
         rm -f -- "$candidate"
         return 1
     }
-    if [[ ${1:-} != guest-only ]] && ! confirm 'Save these login-screen changes?'; then
+    if [[ ${1:-} != guest-only && ${1:-} != batch-login ]] && ! confirm 'Save these login-screen changes?'; then
         rm -f -- "$candidate"
         return
     fi
