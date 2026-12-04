@@ -1,6 +1,9 @@
 #!/bin/bash
 # CyberPatriot Linux Mint 21.x helper.
 # Run: sudo bash cyberpatriot-mint21.sh
+# A runs the default pass immediately. R sets optional cleanup and inbound ports.
+# References: Ripper1004/CyberPatriot-Toolkit (Linux), Minagera/CyberPatriot
+# (Linux password/firewall examples), ansible-lockdown/UBUNTU22-CIS (Jammy).
 # Read the image README and finish forensic questions before making changes.
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -9,6 +12,10 @@ umask 077
 set -o pipefail
 
 STATE=''
+ROUND_REMOVE_SOFTWARE=0
+ROUND_STOP_FTP=0
+ROUND_QUARANTINE_MP3=0
+BATCH_UFW_PORTS=''
 OPERATOR=${SUDO_USER:-}
 RECOVERY=''
 UID_MIN=1000
@@ -571,7 +578,12 @@ quarantine_mp3() {
     [[ $target == /home/* && ${target,,} == *.mp3 ]] || return
     printf 'Quarantine: %q\n' "$target"
     confirm 'Move this file to the private session folder?' || return
-    run python3 - "$target" "$STATE" <<'PYTHON'
+    quarantine_mp3_path "$target"
+}
+
+quarantine_mp3_path() {
+    local target=$1
+    run python3 -I - "$target" "$STATE" <<'PYTHON'
 import json
 import os
 from pathlib import PurePosixPath
@@ -778,10 +790,893 @@ mint_supported() {
     grep -Eq '^UBUNTU_CODENAME="?jammy"?$' "$release_file"
 }
 
+# Restrict this transaction to the installed Mint release and signed Jammy archives.
+# Mint 21's Software Sources writes official-package-repositories.list; other layouts
+# are left to the operator. Files under /etc/apt are not rewritten by this action.
+batch_update_packages() (
+    local sources=/etc/apt/sources.list.d/official-package-repositories.list
+    local codename workdir outstanding plan
+    local -a updates=()
+    if [[ ! -r $sources || ! -x /usr/bin/python3 ]] ||
+        ! /usr/bin/python3 -I -c 'import apt, apt_pkg' 2>/dev/null; then
+        warn 'Mint Software Sources or python3-apt is unavailable. Check Update Manager.'
+        return 2
+    fi
+    codename=$(awk -F= '$1=="VERSION_CODENAME" {gsub(/"/,"",$2);print $2}' /etc/os-release)
+    case $codename in vanessa|vera|victoria|virginia) ;; *) warn 'Unknown Mint 21 release; review updates in Update Manager.'; return 2;; esac
+    outstanding=$(dpkg --audit) || return 1
+    if [[ -n $outstanding ]]; then warn 'dpkg reports unfinished package work. Repair the package database first.'; return 2; fi
+
+    workdir=$(mktemp -d /var/tmp/mint-security-updates.XXXXXXXX) || return 1
+    trap 'rm -rf -- "$workdir"' EXIT
+    mkdir -p "$workdir/lists" "$workdir/parts" || return 1
+    chmod 0755 "$workdir" "$workdir/lists" "$workdir/parts" || return 1
+    # Use the configured mirror URLs, with each distribution explicitly bound to
+    # its archive keyring or signing-key fingerprint. Ignore PPAs and backports.
+    /usr/bin/python3 -I - "$sources" "$codename" "$workdir/sources.list" <<'PY' || return 2
+import pathlib
+import re
+import sys
+from urllib.parse import urlsplit
+
+source_file, codename, output = sys.argv[1:]
+mint_key = "302F0738F465C1535761F965A6616109451BBBF2"
+ubuntu_keyring = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+if not pathlib.Path(ubuntu_keyring).is_file():
+    sys.exit("Ubuntu archive keyring missing. Review updates in Update Manager.")
+lines = []
+suites = set()
+for raw in pathlib.Path(source_file).read_text().splitlines():
+    line = raw.partition("#")[0].strip()
+    match = re.fullmatch(r"deb\s+(?:\[([^\]]+)\]\s+)?(\S+)\s+(\S+)\s+(.+)", line)
+    if not match:
+        continue
+    options, uri, suite, components = match.groups()
+    if suite not in {"jammy", "jammy-updates", "jammy-security", codename}:
+        continue
+    # Never silently change explicit source restrictions, including arch=.
+    if options:
+        sys.exit("Custom APT source options detected. Review updates in Update Manager.")
+    parsed = urlsplit(uri)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        sys.exit("Unsupported APT mirror URL. Review Software Sources.")
+    allowed = {"main", "universe", "multiverse", "restricted"}
+    key = ubuntu_keyring
+    if suite == codename:
+        allowed = {"main", "upstream", "import", "backport"}
+        key = mint_key
+    components = [value for value in components.split() if value in allowed]
+    if components:
+        lines.append(f"deb [signed-by={key}] {uri} {suite} {' '.join(components)}")
+        suites.add(suite)
+if not {codename, "jammy", "jammy-security"}.issubset(suites):
+    sys.exit("Incomplete Mint/Jammy security sources. Review Software Sources.")
+pathlib.Path(output).write_text("\n".join(lines) + "\n")
+PY
+    chmod 0644 "$workdir/sources.list" || return 1
+    local -a options=(
+        -o "Dir::Etc::sourcelist=$workdir/sources.list"
+        -o "Dir::Etc::sourceparts=$workdir/parts"
+        -o "Dir::State::lists=$workdir/lists"
+        -o 'Dir::Cache::pkgcache=' -o 'Dir::Cache::srcpkgcache='
+        -o APT::Update::Error-Mode=any
+        -o APT::Get::AllowUnauthenticated=false
+        -o Acquire::AllowInsecureRepositories=false
+        -o Acquire::AllowDowngradeToInsecureRepositories=false
+        -o Acquire::Check-Valid-Until=true
+        -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
+        -o Acquire::Languages=none -o DPkg::Lock::Timeout=25
+    )
+    run apt-get "${options[@]}" update || return 1
+    /usr/bin/python3 -I - "$workdir" "$codename" > "$workdir/targets" <<'PY' || return 1
+import pathlib
+import sys
+import apt
+import apt_pkg
+
+workdir, codename = sys.argv[1:]
+for key, value in {
+    "Dir::Etc::sourcelist": f"{workdir}/sources.list",
+    "Dir::Etc::sourceparts": f"{workdir}/parts",
+    "Dir::State::lists": f"{workdir}/lists",
+    "Dir::Cache::pkgcache": "",
+    "Dir::Cache::srcpkgcache": "",
+}.items():
+    apt_pkg.config.set(key, value)
+cache = apt.Cache()
+for package in cache:
+    current, candidate = package.installed, package.candidate
+    if not current or not candidate or not package.is_upgradable or package._pkg.selected_state == apt_pkg.SELSTATE_HOLD:
+        continue
+    # A superseding Jammy update can contain a fix originally shipped in the
+    # security pocket. Keep APT's newer candidate in that case.
+    security = any(
+        apt_pkg.version_compare(version.version, current.version) > 0
+        and apt_pkg.version_compare(version.version, candidate.version) <= 0
+        and any(o.trusted and o.origin == "Ubuntu" and o.archive == "jammy-security" for o in version.origins)
+        for version in package.versions
+    )
+    targeted = candidate.source_name in {"chromium", "openssh", "sudo", "firefox", "thunderbird"}
+    if (security or targeted) and any(
+        o.trusted and (o.origin == "Ubuntu" and o.archive in {"jammy", "jammy-security", "jammy-updates"}
+                       or o.origin.lower() == "linuxmint" and o.archive == codename)
+        for o in candidate.origins
+    ):
+        name = package.shortname if candidate.architecture == "all" else package.fullname
+        print(f"{name}={candidate.version}")
+PY
+    mapfile -t updates < "$workdir/targets"
+    if (( ! ${#updates[@]} )); then say 'No eligible installed security or target-app updates found in the signed archives.'; return 0; fi
+    plan=$(mktemp "$STATE/apt-plan-XXXXXXXX") || return 1
+    options+=(--no-remove --no-install-recommends --only-upgrade
+        -o APT::Get::allow-downgrades=false -o APT::Get::allow-change-held-packages=false
+        -o Dpkg::Options::=--force-confold)
+    apt-get "${options[@]}" --simulate install "${updates[@]}" > "$plan" || { cat "$plan"; return 1; }
+    say "Selected ${#updates[@]} installed package update(s). Transaction details: $plan"
+    run env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l UCF_FORCE_CONFFOLD=1 \
+        apt-get "${options[@]}" --assume-yes install "${updates[@]}" </dev/null || return 1
+    local target observed
+    for target in "${updates[@]}"; do
+        observed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' -- "${target%%=*}") || return 1
+        [[ $observed == "installed ${target#*=}" ]] || { warn "Could not verify $target."; return 1; }
+    done
+    if [[ -e /var/run/reboot-required ]]; then say 'The system reports a reboot is needed. Schedule it after checking required services.'; fi
+    return 0
+)
+
+batch_apps() {
+    batch_step 'Install signed security and target-app updates' batch_update_packages
+}
+
+# Build a policy candidate in deterministic order. Additional pwquality snippets
+# contribute stronger limits but their unrelated directives stay in their files.
+batch_policy_candidate() {
+    local kind=$1 main=$2
+    shift 2
+    awk -v mode="$kind" -v main="$main" '
+        BEGIN {
+            if (mode=="aging") {
+                count=split("PASS_MAX_DAYS PASS_MIN_DAYS PASS_WARN_AGE", keys)
+                bound["PASS_MAX_DAYS"]=90; bound["PASS_MIN_DAYS"]=1; bound["PASS_WARN_AGE"]=7
+            } else {
+                count=split("minlen minclass dcredit ucredit lcredit ocredit enforcing", keys)
+                bound["minlen"]=14; bound["minclass"]=3; bound["enforcing"]=1
+                bound["dcredit"]=0; bound["ucredit"]=0; bound["lcredit"]=0; bound["ocredit"]=0
+            }
+        }
+        {
+            line=$0; sub(/#.*/, "", line); gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+            fields=split(line,a, /[[:space:]=]+/); key=(mode=="quality" ? tolower(a[1]) : a[1])
+            if (!(key in bound)) { if(FILENAME==main) print; next }
+            if (fields!=2 || a[2] !~ /^-?[0-9]+$/) { bad=1; next }
+            n=a[2]+0
+            if (key=="PASS_MAX_DAYS") { if(n>=0 && n<bound[key]) bound[key]=n }
+            else if (key ~ /credit$/) { if(n<bound[key]) bound[key]=n }
+            else if (n>bound[key]) bound[key]=n
+        }
+        END {
+            if(bad || (mode=="aging" && bound["PASS_MIN_DAYS"]>bound["PASS_MAX_DAYS"]) ||
+               (mode=="quality" && (bound["minclass"]>4 || bound["enforcing"]!=1))) exit 2
+            for(i=1;i<=count;i++) {
+                key=keys[i]; print key (mode=="aging" ? " " : " = ") bound[key]
+            }
+        }
+    ' "$@" "$main"
+}
+
+batch_install_candidate() {
+    local candidate=$1 target=$2
+    if ! cmp -s -- "$candidate" "$target"; then
+        atomic_config_install "$candidate" "$target" || return 1
+    fi
+    cmp -s -- "$candidate" "$target" || return 1
+}
+
+batch_aging_defaults() {
+    local target=/etc/login.defs candidate rc
+    [[ -f $target && ! -L $target ]] || { warn 'Unexpected login.defs file.'; return 2; }
+    candidate=$(mktemp "$STATE/aging-XXXXXXXX") || return 1
+    batch_policy_candidate aging "$target" > "$candidate" || {
+        rc=$?; warn 'Review malformed or conflicting password-aging defaults.'; return "$rc"
+    }
+    batch_install_candidate "$candidate" "$target"
+}
+
+# Accept the local pam-auth-update stack, including optional desktop keyrings.
+# Custom controls and delegated/domain stacks need an administrator to check
+# whether another module can bypass the local password check.
+batch_pam_shape() {
+    awk '
+        { sub(/#.*/, ""); if (!NF) next }
+        $1!="password" {bad=1; next}
+        $2~/^(requisite|required)$/ && $3 ~ /(^|\/)pam_pwquality\.so$/ {
+            if(stage!=0 || quality++) bad=1
+            for(i=4;i<=NF;i++) if(tolower($i) ~ /^(conf|minlen|minclass|[dulo]credit|enforcing)=/) bad=1
+            next
+        }
+        $2=="[success=1" && $3=="default=ignore]" && $4=="pam_unix.so" {
+            if(stage!=0) bad=1
+            token=0; for(i=5;i<=NF;i++) if($i=="use_authtok") token=1
+            if(quality && !token) bad=1
+            stage=1; next
+        }
+        $2=="requisite" && $3=="pam_deny.so" && stage==1 {stage=2; next}
+        $2=="required" && $3=="pam_permit.so" && stage==2 {stage=3; next}
+        $2=="optional" && stage==3 {next}
+        {bad=1}
+        END {if(bad || stage!=3) exit 2; print (quality ? "quality" : "unix")}
+    ' "$1"
+}
+
+batch_password_quality() {
+    local pam=/etc/pam.d/common-password target=/etc/security/pwquality.conf candidate rc file
+    local -a snippets=()
+    [[ -f $pam && ! -L $pam ]] || { warn 'The local password stack is unavailable.'; return 2; }
+    candidate=$(mktemp "$STATE/password-policy-XXXXXXXX") || return 1
+    local shape
+    shape=$(batch_pam_shape "$pam") || { warn 'Custom or incomplete PAM stack. Review password policy manually.'; return 2; }
+    if [[ $shape == quality ]]; then
+        local module
+        module=$(dpkg-query -L libpam-pwquality 2>/dev/null | awk '/\/pam_pwquality\.so$/ {print; exit}')
+        if [[ ! -f $module ]]; then warn 'The configured PAM quality module is missing.'; return 2; fi
+        [[ -f $target && ! -L $target && ! -L /etc/security/pwquality.conf.d ]] || return 2
+        for file in /etc/security/pwquality.conf.d/*.conf; do
+            [[ -e $file || -L $file ]] || continue
+            [[ -f $file && ! -L $file ]] || { warn "Review unusual pwquality policy: $file"; return 2; }
+            snippets+=("$file")
+        done
+        batch_policy_candidate quality "$target" "${snippets[@]}" > "$candidate" || {
+            rc=$?; warn 'Review malformed or conflicting password-quality values.'; return "$rc"
+        }
+        batch_install_candidate "$candidate" "$target"
+    else
+        # The standard Mint common-password stack can enforce length through
+        # pam_unix even when the optional pwquality module is absent.
+        if ! awk '
+            /^[[:space:]]*password[[:space:]]+\[success=1[[:space:]]+default=ignore\][[:space:]]+pam_unix\.so([[:space:]]|$)/ {
+                found++; comment=""; line=$0
+                pos=index(line,"#"); if(pos) { comment=substr(line,pos); line=substr(line,1,pos-1) }
+                fields=split(line,args,/[[:space:]]+/); seen=0; obscure=0; hash=0
+                for (i=1;i<=fields;i++) {
+                    if (args[i] ~ /^minlen=/) {
+                        value=substr(args[i],8)
+                        if (seen++ || value !~ /^[0-9]+$/) bad=1
+                        else if (value+0<14) sub(/minlen=[0-9]+/,"minlen=14",line)
+                    }
+                    if(args[i]=="obscure") obscure=1
+                    if(args[i] ~ /^(yescrypt|sha512|sha256)$/) hash=1
+                }
+                if(!hash) bad=1
+                sub(/[[:space:]]+$/, "", line)
+                if(!obscure) line=line " obscure"
+                if(!seen) line=line " minlen=14"
+                print line (comment ? " " comment : ""); next
+            }
+            /^[[:space:]]*password[[:space:]]/ && /pam_unix\.so/ {bad=1}
+            {print}
+            END {exit (found!=1 || bad)}
+        ' "$pam" > "$candidate"; then
+            warn 'Review the custom PAM password stack. No supported enforcing profile found.'
+            return 2
+        fi
+        batch_install_candidate "$candidate" "$pam" || return 1
+        say 'Minimum password length enforced by pam_unix for ordinary local password changes; pwquality is not active.'
+    fi
+}
+
+batch_account_permissions() {
+    local path gid owner mode allowed wanted target_gid rc=0 shadow_gid metadata
+    shadow_gid=$(getent group shadow | cut -d: -f3)
+    [[ $shadow_gid =~ ^[0-9]+$ ]] || return 2
+    for path in /etc/{passwd,group,shadow,gshadow}{,-} /etc/sudoers; do
+        if [[ -L $path || ( -e $path && ! -f $path ) ]]; then
+            warn "Review nonregular file: $path"; rc=1; continue
+        fi
+        [[ -e $path ]] || continue
+        metadata=$(stat -c '%u %g %a' -- "$path") || return 1
+        read -r owner gid mode <<< "$metadata" || return 1
+        target_gid=0
+        case $path in
+            /etc/shadow*|/etc/gshadow*)
+                allowed=0640
+                # A root-only group is at least as restrictive as the shadow group.
+                [[ $gid == 0 ]] || target_gid=$shadow_gid
+                ;;
+            /etc/sudoers) allowed=0440;;
+            *) allowed=0644;;
+        esac
+        printf -v wanted '%o' "$((8#$mode & allowed))"
+        if [[ $owner != 0 || $gid != "$target_gid" || $mode != "$wanted" ]]; then
+            backup "$path" || return 1
+            run chown "0:$target_gid" -- "$path" && run chmod "$wanted" -- "$path" || return 1
+            [[ $(stat -c '%u:%g:%a' -- "$path") == "0:$target_gid:$wanted" ]] || return 1
+        fi
+    done
+    if [[ -f /etc/sudoers ]]; then
+        command -v visudo >/dev/null && visudo -c >/dev/null || { warn 'Review sudoers validation errors.'; return 1; }
+    fi
+    return "$rc"
+}
+
+batch_kernel_defaults() {
+    local target=/etc/sysctl.d/90-cyberpatriot-batch.conf marker='# CyberPatriot Mint baseline'
+    local configuration=$marker key value previous before i
+    local -a keys=(kernel.randomize_va_space kernel.kptr_restrict fs.suid_dumpable fs.protected_hardlinks fs.protected_symlinks net.ipv4.icmp_echo_ignore_broadcasts)
+    local -a values=(2 2 0 1 1 1) observed=()
+    # Keep stronger runtime restrictions where Mint already supplies them.
+    # Optional interfaces vary with the kernel and its security modules.
+    local item minimum
+    for item in kernel.yama.ptrace_scope:1 fs.protected_fifos:1 fs.protected_regular:1; do
+        key=${item%:*}; minimum=${item#*:}
+        [[ -e /proc/sys/${key//./\/} ]] || continue
+        previous=$(sysctl -n "$key") || return 1
+        [[ $previous =~ ^[0-3]$ ]] || { warn "Unexpected current value for $key."; return 2; }
+        keys+=("$key")
+        if (( previous > minimum )); then values+=("$previous"); else values+=("$minimum"); fi
+    done
+    if [[ -L $target || ( -e $target && ! -f $target ) ]]; then return 2; fi
+    if [[ -e $target ]] && ! grep -Fxq "$marker" "$target"; then
+        warn "Existing unrecognized policy file: $target"; return 2
+    fi
+    before=$(mktemp "$STATE/kernel-runtime-before-XXXXXXXX") || return 1
+    for i in "${!keys[@]}"; do
+        key=${keys[i]}; value=${values[i]}
+        previous=$(sysctl -n "$key") || return 1
+        observed+=("$previous")
+        printf '%s=%s\n' "$key" "$previous" >>"$before" || return 1
+        configuration+=$'\n'"$key=$value"
+    done
+    for i in "${!keys[@]}"; do
+        if [[ ${observed[i]} != "${values[i]}" ]]; then
+            run sysctl -q -w "${keys[i]}=${values[i]}" || { warn "Partial kernel changes; previous values: $before"; return 1; }
+        fi
+        [[ $(sysctl -n "${keys[i]}") == "${values[i]}" ]] || return 1
+    done
+    if ! cmp -s "$target" <(printf '%s\n' "$configuration"); then
+        install_hardening_dropin "$target" "$configuration" || { warn "Live settings applied but persistence failed: $target"; return 1; }
+    fi
+}
+
+batch_journal() {
+    local target=/etc/systemd/journald.conf.d/90-cyberpatriot-storage.conf content effective journal_dir
+    content=$'[Journal]\nStorage=persistent'
+    systemctl is-active --quiet systemd-journald.service || { warn 'journald is inactive.'; return 2; }
+    if [[ -L $target || ( -e $target && ! -f $target ) ]]; then return 2; fi
+    if [[ -f $target ]] && ! cmp -s "$target" <(printf '%s\n' "$content"); then
+        warn "Existing custom configuration in $target; review manually."; return 2
+    fi
+    if [[ ! -f $target ]]; then install_hardening_dropin "$target" "$content" || return 1; fi
+    effective=$(systemd-analyze cat-config systemd/journald.conf | awk '
+        /^[[:space:]]*\[/ { section=$0; gsub(/[[:space:]]/,"",section) }
+        section=="[Journal]" && /^[[:space:]]*Storage[[:space:]]*=/ {
+            sub(/^[^=]*=/,""); gsub(/[[:space:]]/,""); value=$0
+        }
+        END { print value }
+    ') || return 1
+    [[ $effective == persistent ]] || { warn 'A later journal policy overrides persistent storage.'; return 2; }
+    journal_dir="/var/log/journal/$(cat /etc/machine-id)"
+    # Check the active journal file, not just the configuration or an old
+    # on-disk journal left behind by a previous boot.
+    local pid
+    pid=$(systemctl show --property=MainPID --value systemd-journald.service) || return 1
+    if [[ $pid =~ ^[1-9][0-9]*$ ]] && find "/proc/$pid/fd" -maxdepth 1 -type l -lname "$journal_dir/system*.journal" -print -quit 2>/dev/null | grep -q .; then
+        return 0
+    fi
+    run systemctl restart systemd-journald.service && run journalctl --flush || return 1
+    pid=$(systemctl show --property=MainPID --value systemd-journald.service) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && find "/proc/$pid/fd" -maxdepth 1 -type l -lname "$journal_dir/system*.journal" -print -quit | grep -q . || { warn 'Could not verify an active persistent system journal.'; return 1; }
+}
+
+batch_installed_logger() {
+    local unit=$1 state enabled
+    state=$(systemctl show --property=LoadState --value "$unit") || return 1
+    [[ $state == loaded ]] || { say "$unit is $state."; return 2; }
+    enabled=$(systemctl is-enabled "$unit" 2>/dev/null) || :
+    case $enabled in
+        enabled) ;;
+        disabled)
+            printf '%s: %s, %s\n' "$unit" "$enabled" "$(systemctl is-active "$unit")" >> "$STATE/logging-before.txt" || return 1
+            run systemctl enable "$unit" || return 1;;
+        *) warn "$unit has a custom activation state: $enabled"; return 2;;
+    esac
+    if ! systemctl is-active --quiet "$unit"; then run systemctl start "$unit" || return 1; fi
+    [[ $(systemctl is-enabled "$unit") == enabled ]] && systemctl is-active --quiet "$unit" || return 1
+}
+
+batch_disallow_blank_passwords() {
+    local target=/etc/pam.d/common-auth candidate
+    [[ -f $target && ! -L $target && -r /etc/shadow ]] || { warn 'Local authentication policy is unavailable.'; return 2; }
+    candidate=$(mktemp "$STATE/common-auth-XXXXXXXX") || return 1
+    # Edit only the pam_unix argument on the standard local-authentication line.
+    # Keep PAM jump counts, other modules, comments and unrelated arguments.
+    if ! awk '
+        { text=$0; sub(/#.*/, "", text) }
+        text ~ /^[[:space:]]*auth[[:space:]]/ && text ~ /(^|[[:space:]\/])pam_unix\.so([[:space:]]|$)/ {
+            entries++
+            if (text !~ /^[[:space:]]*auth[[:space:]]+\[success=1[[:space:]]+default=ignore\][[:space:]]+pam_unix\.so([[:space:]]|$)/) bad=1
+            comment=substr($0,length(text)+1)
+            while (match(text, /[[:space:]]+nullok(_secure)?([[:space:]]|$)/)) {
+                text=substr(text,1,RSTART-1) " " substr(text,RSTART+RLENGTH)
+            }
+            print text comment; next
+        }
+        { print }
+        END { if (bad || entries!=1) exit 2 }
+    ' "$target" > "$candidate"; then
+        warn 'Review the custom authentication stack for blank-password grants.'
+        return 2
+    fi
+    if cmp -s "$target" "$candidate"; then return 0; fi
+    if ! awk -F: '$2=="" {blank=1} END {exit blank}' /etc/shadow; then
+        warn 'At least one local account has a blank password. Review users under 3, then rerun A.'
+        return 2
+    fi
+    batch_install_candidate "$candidate" "$target"
+}
+
+batch_apparmor() {
+    if [[ ! -r /sys/module/apparmor/parameters/enabled ]] ||
+        ! grep -qx Y /sys/module/apparmor/parameters/enabled; then
+        warn 'AppArmor is disabled at the kernel level. Review boot policy before enabling it.'
+        return 2
+    fi
+    if [[ ! -r /sys/kernel/security/apparmor/profiles ]] ||
+        ! grep -q ' (enforce)$' /sys/kernel/security/apparmor/profiles; then
+        warn 'No enforce-mode profiles could be verified. Review AppArmor policies before loading them.'
+        return 2
+    fi
+    batch_installed_logger apparmor.service
+}
+
+batch_os() {
+    batch_step 'Block blank passwords in local PAM authentication' batch_disallow_blank_passwords
+    batch_step 'Password length and quality' batch_password_quality
+    batch_step 'Aging defaults for new accounts' batch_aging_defaults
+    batch_step 'Account database and sudoers permissions' batch_account_permissions
+    batch_step 'Kernel and filesystem protections' batch_kernel_defaults
+    batch_step 'Persistent system journal' batch_journal
+    batch_step 'System logging service' batch_installed_logger rsyslog.service
+    batch_step 'Audit logging service' batch_installed_logger auditd.service
+    batch_step 'AppArmor service and loaded profiles' batch_apparmor
+}
+
+batch_cleanup_packages() {
+    local inventory="$BATCH_DIR/software-inventory.tsv" plan="$BATCH_DIR/software-removal-plan.txt"
+    local name source status wanted essential protected before_version
+    local -a targets=()
+    # Restrict candidates to binary packages built from these two specific source packages.
+    dpkg-query -W -f='${binary:Package}|${source:Package}|${db:Status-Status}|${db:Status-Want}|${Essential}|${Protected}|${Version}\n' |
+        awk -F '|' '$3 == "installed" &&
+          (($2 == "freeciv" && $1 ~ /^freeciv(:|[-]|$)/) ||
+           ($2 == "ettercap" && $1 ~ /^ettercap(:|[-]|$)/)) {print}' > "$inventory" || return 1
+    if [[ ! -s $inventory ]]; then say 'No installed Freeciv or Ettercap APT packages found.'; return 0; fi
+    say "Installed candidates (name, source, state, selection, essential, protected, version):"
+    cat -- "$inventory" || return 1
+    [[ ${ROUND_REMOVE_SOFTWARE:-0} == 1 ]] || { say 'Check the README before removing either product.'; return 2; }
+    while IFS='|' read -r name source status wanted essential protected before_version; do
+        if [[ $wanted != install || $essential == yes || $protected == yes ]]; then
+            warn "$name is held, protected, essential or pending a different operation. Review manually."
+            return 2
+        fi
+        targets+=("$name")
+    done < "$inventory"
+    # APT's resolver may propose dropping another package to satisfy dependencies.
+    # Require an exact plan, then use dpkg to remove precisely the reviewed names.
+    # dpkg checks current dependencies under its lock and does not resolve conflicts
+    # by silently removing a newly installed dependent.
+    apt-get --simulate --no-auto-remove remove "${targets[@]}" > "$plan" || return 1
+    if ! awk -F '|' 'NR==FNR {n=$1; sub(/:.*/, "", n); desired[n]=1; next}
+        {split($0,a,/[[:space:]]+/); if(a[1]=="Inst" || a[1]=="Conf" || a[1]=="Purg") bad=1;
+         if(a[1]=="Remv") {n=a[2]; sub(/:.*/, "", n); if(!(n in desired)) bad=1; seen[n]=1}}
+        END {for(n in desired) if(!(n in seen)) bad=1; exit bad}' "$inventory" "$plan"; then
+        warn "The APT plan differs from the approved package set. Review $plan."
+        return 2
+    fi
+    run env DEBIAN_FRONTEND=noninteractive dpkg --no-act --remove "${targets[@]}" || return 1
+    run env DEBIAN_FRONTEND=noninteractive dpkg --remove "${targets[@]}" || return 1
+    # dpkg retains config-files records; packages without conffiles can disappear.
+    local remaining
+    remaining=$(dpkg-query -W -f='${binary:Package}|${db:Status-Status}\n') || return 1
+    for name in "${targets[@]}"; do
+        if awk -F '|' -v pkg="$name" '$1==pkg && $2!="config-files" && $2!="not-installed" {bad=1} END {exit !bad}' <<< "$remaining"; then
+            warn "Removal did not verify for $name."
+            return 1
+        fi
+    done
+    say "Verified removal of ${#targets[@]} approved package(s)."
+}
+
+batch_cleanup_ftp() {
+    local unit state load id enabled active related properties definition after
+    local result=0 found=0
+    local -a units=(vsftpd.socket proftpd.socket vsftpd.service proftpd.service pure-ftpd.service
+                    pure-ftpd-mysql.service pure-ftpd-postgresql.service pure-ftpd-ldap.service inetutils-ftpd.service)
+    if ! systemctl show --property=Version --value >/dev/null 2>&1; then
+        warn 'Cannot query the running systemd manager for FTP services.'
+        return 2
+    fi
+    local inventory="$BATCH_DIR/ftp-units.tsv"
+    printf 'Unit\tState\tStartup\n' > "$inventory" || return 1
+    for unit in "${units[@]}"; do
+        properties=$(systemctl show -p LoadState -p Id -p ActiveState -p UnitFileState \
+            -p ConsistsOf -p BoundBy -p RequiredBy -p PropagatesStopTo "$unit") || {
+            [[ $properties == *'LoadState=not-found'* ]] && continue
+            warn "Could not inspect $unit."; return 1
+        }
+        load=$(sed -n 's/^LoadState=//p' <<< "$properties")
+        [[ $load != not-found ]] || continue
+        active=$(sed -n 's/^ActiveState=//p' <<< "$properties")
+        enabled=$(sed -n 's/^UnitFileState=//p' <<< "$properties")
+        id=$(sed -n 's/^Id=//p' <<< "$properties")
+        printf '%s\t%s\t%s\n' "$unit" "$active" "$enabled" >> "$inventory" || return 1
+        if [[ $active == inactive && ( $enabled == disabled || $enabled == masked ) ]]; then continue; fi
+        found=1
+        say "$unit: $active, startup ${enabled:-unknown}"
+        if [[ ${ROUND_STOP_FTP:-0} != 1 ]]; then result=2; continue; fi
+        if [[ $load != loaded || $id != "$unit" || ! $enabled =~ ^(enabled|enabled-runtime|disabled)$ ]]; then
+            warn "Review $unit manually (alias, generated, static, masked or unknown unit state)."
+            result=2; continue
+        fi
+        definition=$(systemctl cat -- "$unit") || return 1
+        related=$(sed -nE 's/^(ConsistsOf|BoundBy|RequiredBy|PropagatesStopTo)=(.+)/\2/p' <<< "$properties")
+        # "Also=" in an [Install] section can disable other units as a side effect.
+        if [[ -n $related ]] || grep -Eq '^[[:space:]]*Also[[:space:]]*=[[:space:]]*[^[:space:]]' <<< "$definition"; then
+            warn "Other units may be affected by stopping/disabling $unit. Review manually."
+            result=2; continue
+        fi
+        if [[ $enabled == enabled-runtime ]]; then
+            run systemctl --runtime disable --now "$unit" || return 1
+        else
+            run systemctl disable --now "$unit" || return 1
+        fi
+        after=$(systemctl show -p ActiveState -p UnitFileState "$unit") || return 1
+        grep -Fxq 'ActiveState=inactive' <<< "$after" &&
+            grep -Eq '^UnitFileState=(disabled|masked)$' <<< "$after" || {
+                warn "FTP state did not verify for $unit."; return 1
+            }
+    done
+    if (( ! found )); then say 'No enabled or active known standalone FTP service/socket found.'; fi
+    return "$result"
+}
+
+batch_cleanup_media() {
+    local list="$BATCH_DIR/media-paths.nul" report="$BATCH_DIR/mp3-review.txt" path
+    local count=0 moved=0 failed=0
+    [[ -d /home && ! -L /home ]] || { warn 'Expected a local /home directory.'; return 2; }
+    # Capture one complete inventory before the first move. NUL handles all filenames.
+    if ! find -P /home -xdev -type f -iname '*.mp3' -print0 > "$list"; then
+        warn 'MP3 inventory did not finish. Review skipped paths.'
+        return 1
+    fi
+    : > "$report" || return 1
+    while IFS= read -r -d '' path; do
+        printf '%q\n' "$path" >> "$report" || return 1
+        ((count+=1))
+    done < "$list"
+    if (( ! count )); then say 'No MP3 files found on the /home filesystem.'; return 0; fi
+    say "Found $count MP3 file(s) on the /home filesystem. Inventory: $report"
+    [[ ${ROUND_QUARANTINE_MP3:-0} == 1 ]] || return 2
+    command -v python3 >/dev/null || { warn 'Python 3 is required for quarantine.'; return 2; }
+    while IFS= read -r -d '' path; do
+        if quarantine_mp3_path "$path"; then ((moved+=1)); else ((failed+=1)); fi
+    done < "$list"
+    say "Quarantined $moved of $count file(s). Original paths are recorded in each quarantine directory."
+    (( ! failed ))
+}
+
+batch_cleanup() {
+    batch_step 'Ettercap and Freeciv packages' batch_cleanup_packages
+    batch_step 'Standalone FTP services and sockets' batch_cleanup_ftp
+    batch_step 'MP3 files in local home directories' batch_cleanup_media
+}
+
+batch_ssh_empty_passwords() {
+    local target=/etc/ssh/sshd_config current before proposed service_state
+    command -v sshd >/dev/null || { say 'OpenSSH server is absent.'; return 2; }
+    [[ -f $target && ! -L $target ]] || { say "Review $target manually."; return 2; }
+    sshd -t -f "$target" || { warn 'Existing sshd configuration cannot be validated.'; return 1; }
+    current=$(sshd -T -f "$target") || return 1
+    if grep -qx 'permitemptypasswords no' <<< "$current"; then
+        say 'Global SSH policy already rejects empty passwords. Review Match exceptions separately.'
+        return 0
+    fi
+    service_state=$(systemctl show -p ActiveState --value ssh.service) || return 1
+    case $service_state in active|inactive|failed) ;; *) say 'SSH service is transitioning. Retry after it settles.'; return 2;; esac
+    before=$(mktemp "$STATE/sshd-before-XXXXXXXX") || return 1
+    cp -a -- "$target" "$before" || return 1
+    proposed=$(mktemp "$STATE/sshd-proposed-XXXXXXXX") || return 1
+    # OpenSSH uses the first global value. Preserve includes, Match blocks and other settings.
+    { printf '%s\n' 'PermitEmptyPasswords no' && cat -- "$before"; } > "$proposed" || return 1
+    sshd -t -f "$proposed" && current=$(sshd -T -f "$proposed") &&
+        grep -qx 'permitemptypasswords no' <<< "$current" || return 1
+    cmp -s -- "$target" "$before" || { warn 'SSH configuration changed during review.'; return 1; }
+    if atomic_config_install "$proposed" "$target" &&
+       sshd -t -f "$target" && current=$(sshd -T -f "$target") &&
+       grep -qx 'permitemptypasswords no' <<< "$current" &&
+       { [[ $service_state != active ]] || run systemctl reload ssh.service; }; then
+        say 'Verified the global SSH empty-password policy. Review Match exceptions separately.'
+        return 0
+    fi
+    warn "SSH change failed. Restoring the previous configuration from $before."
+    if ! atomic_config_install "$before" "$target" || ! sshd -t -f "$target"; then
+        warn "Restore failed. Inspect $target and $before at the console."
+    elif [[ $service_state == active ]]; then
+        run systemctl reload ssh.service || warn 'Restored SSH configuration needs a manual reload.'
+    fi
+    return 1
+}
+
+batch_lightdm_guest_disabled() {
+    local values=$1
+    grep -qx 'allow-guest=false' <<< "$values" &&
+        ! grep -Eq '^(autologin-guest|greeter-allow-guest)=true$' <<< "$values"
+}
+
+batch_lightdm_guest() {
+    local config normalized seat
+    command -v lightdm >/dev/null || { say 'LightDM is absent.'; return 2; }
+    if [[ ! -r /etc/X11/default-display-manager ]] ||
+        ! grep -Eq '/lightdm$' /etc/X11/default-display-manager; then
+        say 'LightDM is not the configured display manager.'; return 2
+    fi
+    config=$(env -u XDG_CONFIG_DIRS -u XDG_DATA_DIRS lightdm --show-config 2>&1) || return 1
+    normalized=$(lightdm_normalize <<< "$config") &&
+        lightdm_single_seat <<< "$normalized" || { say 'Custom LightDM seat configuration. Use D to review.'; return 2; }
+    seat=$(lightdm_seat_values <<< "$normalized") || return 1
+    if grep -qx 'autologin-guest=true' <<< "$seat"; then
+        say 'Guest autologin is configured. Verify the README, then use D to change it.'; return 2
+    fi
+    if batch_lightdm_guest_disabled "$seat"; then say 'LightDM guest sessions are disabled.'; return 0; fi
+    # Use the same candidate validation, atomic update and rollback as menu D.
+    lightdm_menu guest-only || return 1
+    config=$(env -u XDG_CONFIG_DIRS -u XDG_DATA_DIRS lightdm --show-config 2>&1) &&
+        normalized=$(lightdm_normalize <<< "$config") &&
+        lightdm_single_seat <<< "$normalized" &&
+        seat=$(lightdm_seat_values <<< "$normalized") && batch_lightdm_guest_disabled "$seat" || {
+        warn 'Guest policy did not verify. Review the LightDM configuration under D.'
+        return 2
+    }
+}
+
+batch_has_external_listener() {
+    # ss -H -n -l -t -u: Netid State Recv-Q Send-Q LocalEndpoint PeerEndpoint.
+    # Treat any unrecognized local endpoint as externally reachable.
+    awk 'NF && $5 !~ /^127\.[0-9]+\.[0-9]+\.[0-9]+(%[^:]*)?:[0-9]+$/ && $5 !~ /^\[::1(%[^]]*)?\]:[0-9]+$/ {found=1}
+        END {exit !found}'
+}
+
+batch_ufw() {
+    local status sockets tool rules forwarding v6forwarding plan=${BATCH_UFW_PORTS:-} port
+    local -a ports=()
+    command -v ufw >/dev/null || { say 'UFW is absent. Install it under 8 if required.'; return 2; }
+    status=$(ufw status) || return 1
+    if grep -qx 'Status: active' <<< "$status"; then
+        status=$(ufw status verbose) || return 1
+        local inbound_policy=restrictive configured
+        if ! grep -Eq '^Default: (deny|reject) \(incoming\)' <<< "$status"; then
+            if ! grep -Eq '^Default: allow \(incoming\)' <<< "$status"; then
+                warn 'Unrecognized UFW inbound policy. Review under 6.'; return 2
+            fi
+            if [[ -z $plan || -n ${SSH_CONNECTION:-}${SSH_CLIENT:-} ]]; then
+                warn 'Inbound default is allow. From the VM console set required ports under R and rerun A.'
+                return 2
+            fi
+            inbound_policy=permissive
+        fi
+        if [[ -n $plan && $plan != none ]]; then
+            read -r -a ports <<< "$plan"
+            for port in "${ports[@]}"; do valid_port "$port" || return 1; done
+            configured=$(ufw show added) || return 1
+            for port in "${ports[@]}"; do
+                grep -Fxq "ufw allow $port" <<< "$configured" && continue
+                backup /etc/ufw || return 1
+                run ufw allow "$port" || return 1
+            done
+        fi
+        if [[ $inbound_policy == permissive ]]; then
+            backup /etc/ufw && backup /etc/default/ufw || return 1
+            run ufw default deny incoming || return 1
+            status=$(ufw status verbose) && grep -Eq '^Default: deny \(incoming\)' <<< "$status" || return 1
+        fi
+        say 'UFW is active with a restrictive incoming default. Test required connectivity after any rule changes.'
+        return 0
+    fi
+    grep -qx 'Status: inactive' <<< "$status" || { warn 'Unrecognized UFW status.'; return 1; }
+    if [[ -n ${SSH_CONNECTION:-}${SSH_CLIENT:-} ]]; then say 'Run from the VM console to activate UFW.'; return 2; fi
+    forwarding=$(sysctl -n net.ipv4.ip_forward) || return 1
+    v6forwarding=0
+    if [[ -e /proc/sys/net/ipv6/conf/all/forwarding ]]; then
+        v6forwarding=$(sysctl -n net.ipv6.conf.all.forwarding) || return 1
+    fi
+    if [[ $forwarding != 0 || $v6forwarding != 0 ]]; then
+        say 'Forwarding is active. Review routed traffic under 6.'; return 2
+    fi
+    for tool in nft iptables-save ip6tables-save; do
+        command -v "$tool" >/dev/null || continue
+        if [[ $tool == nft ]]; then
+            rules=$(nft list ruleset) || return 1
+            if [[ -n $rules ]]; then say 'An nftables ruleset exists. Review firewall ownership under 6.'; return 2; fi
+        else
+            rules=$("$tool") || return 1
+            if grep -Eq '^(-A |:[^ ]+ (DROP|REJECT|-))' <<< "$rules"; then
+                say 'Existing packet-filter rules require review under 6.'; return 2
+            fi
+        fi
+    done
+    if [[ -z $plan ]]; then
+        sockets=$(ss -H -lntu) || return 1
+        if batch_has_external_listener <<< "$sockets"; then
+            say 'Network services are listening. Set required ports under R and rerun A, or configure UFW under 6.'
+            return 2
+        fi
+    elif [[ $plan != none ]]; then
+        [[ $plan != *$'\n'* ]] || { warn 'Specify UFW ports on one line.'; return 1; }
+        read -r -a ports <<< "$plan"
+        (( ${#ports[@]} )) || { warn 'Empty UFW port list. Use none for a confirmed workstation-only image.'; return 1; }
+        for port in "${ports[@]}"; do valid_port "$port" || { warn "Invalid approved UFW port: $port"; return 1; }; done
+    fi
+    if ! grep -Eq '^DEFAULT_OUTPUT_POLICY="ACCEPT"$' /etc/default/ufw ||
+       ! grep -Eq '^DEFAULT_INPUT_POLICY="(DROP|REJECT)"$' /etc/default/ufw; then
+        say 'Nonstandard firewall defaults. Review the intended policy under 6.'; return 2
+    fi
+    backup /etc/ufw && backup /etc/default/ufw || return 1
+    for port in "${ports[@]}"; do
+        run ufw allow "$port" || { warn 'One or more rules may already be saved. Review under 6.'; return 1; }
+    done
+    run ufw --force enable || { warn 'Activation failed. Verify UFW state and saved rules under 6.'; return 1; }
+    status=$(ufw status) || return 1
+    grep -qx 'Status: active' <<< "$status" || { warn 'UFW activation did not verify.'; return 1; }
+    say 'UFW is active. Test required connectivity from another machine.'
+}
+
+batch_firewall_logging() {
+    local status
+    command -v ufw >/dev/null || { say 'UFW is absent.'; return 2; }
+    status=$(ufw status verbose) || return 1
+    if ! grep -qx 'Status: active' <<< "$status"; then say 'Enable UFW before configuring its logging.'; return 2; fi
+    if grep -Eq '^Logging: on([[:space:]]|$)' <<< "$status"; then return 0; fi
+    grep -qx 'Logging: off' <<< "$status" || { warn 'Unrecognized UFW logging state.'; return 2; }
+    backup /etc/ufw && run ufw logging low || return 1
+    status=$(ufw status verbose) && grep -Eq '^Logging: on([[:space:]]|$)' <<< "$status" || return 1
+}
+
+batch_network() {
+    batch_step 'SSH empty passwords (global policy)' batch_ssh_empty_passwords
+    batch_step 'Mint guest sessions (LightDM)' batch_lightdm_guest
+    batch_step 'Firewall (UFW)' batch_ufw
+    batch_step 'Firewall logging' batch_firewall_logging
+}
+
+# Round-specific decisions persist only while this menu is open.
+round_settings() {
+    local ports port
+    local -a port_list=()
+    while :; do
+        say ''
+        say 'Round settings | choose only what this image README permits'
+        printf '  1  Remove installed Ettercap and Freeciv APT packages   [%s]\n' "$(batch_toggle_label "$ROUND_REMOVE_SOFTWARE")"
+        printf '  2  Stop and disable dedicated FTP services              [%s]\n' "$(batch_toggle_label "$ROUND_STOP_FTP")"
+        printf '  3  Quarantine all MP3s under /home after forensics      [%s]\n' "$(batch_toggle_label "$ROUND_QUARANTINE_MP3")"
+        printf '  4  Required inbound ports                              [%s]\n' "${BATCH_UFW_PORTS:-detect conflicts}"
+        say '  B  Back to main menu'
+        key 'Select: ' || return
+        case $KEY in
+            1) ROUND_REMOVE_SOFTWARE=$((1 - ROUND_REMOVE_SOFTWARE));;
+            2) ROUND_STOP_FTP=$((1 - ROUND_STOP_FTP));;
+            3) ROUND_QUARANTINE_MP3=$((1 - ROUND_QUARANTINE_MP3));;
+            4)
+                say 'At the VM console, list every required inbound port, e.g. 22/tcp 443/tcp.'
+                say 'This authorizes A to allow those ports before applying a default-deny inbound policy.'
+                say 'Use none if the README requires no inbound ports, or auto to reset.'
+                prompt ports 'Ports (blank keeps current setting): ' || return
+                case $ports in
+                    '') continue;;
+                    auto) BATCH_UFW_PORTS='';;
+                    none) BATCH_UFW_PORTS=none;;
+                    *)
+                        read -r -a port_list <<< "$ports"
+                        if (( ! ${#port_list[@]} )); then continue; fi
+                        for port in "${port_list[@]}"; do
+                            if ! valid_port "$port"; then warn "Invalid port: $port"; continue 2; fi
+                        done
+                        BATCH_UFW_PORTS="${port_list[*]}"
+                        ;;
+                esac;;
+            b|q) return;;
+        esac
+    done
+}
+
+batch_toggle_label() {
+    if (( $1 )); then printf 'approved'; else printf 'review only'; fi
+}
+
+batch_step() {
+    local label=$1 detail status result=0 reason=''
+    shift
+    ((batch_number+=1))
+    printf -v detail '%s/%02d.log' "$BATCH_DIR" "$batch_number"
+    printf '  %2d. %s ... ' "$batch_number" "$label"
+    if ! (umask 077; : > "$detail"); then
+        warn 'Could not open step log; action skipped.'
+        ((batch_failed+=1)); return 1
+    fi
+    if ! log "BEGIN $label ($detail)"; then
+        warn 'Could not open action log; action skipped.'
+        ((batch_failed+=1)); return 1
+    fi
+    # A batch action never borrows input from the menu. Its exit code and
+    # diagnostic output are recorded before moving on to independent actions.
+    ( "$@" ) </dev/null >"$detail" 2>&1 || result=$?
+    case $result in
+        0) status=DONE; ((batch_done+=1));;
+        2) status=REVIEW; ((batch_review+=1));;
+        *) status=FAILED; ((batch_failed+=1));;
+    esac
+    printf '%s\n' "$status"
+    if [[ $status != DONE ]]; then
+        reason=$(tail -n 1 "$detail" | LC_ALL=C tr '\t\r' '  ' | cat -v | cut -c 1-220)
+        [[ -z $reason ]] || printf '      %s\n' "$reason"
+        printf '      Details: %s\n' "$detail"
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$status" "$label" "${detail##*/}" "$reason" >> "$BATCH_DIR/results.tsv" &&
+        log "$status $label (exit $result)" || { warn "Could not record final outcome: $label"; ((batch_failed+=1)); return 1; }
+    return 0
+}
+
+batch_cron_permissions() {
+    local path mode owner allowed=0 review=0
+    for path in /etc/crontab /etc/cron.d /etc/cron.{hourly,daily,weekly,monthly}; do
+        [[ -e $path || -L $path ]] || continue
+        if [[ -L $path || ( $path == /etc/crontab && ! -f $path ) || ( $path != /etc/crontab && ! -d $path ) ]]; then
+            warn "Unusual cron path: $path"; review=1; continue
+        fi
+        read -r owner mode < <(stat -c '%u %a' -- "$path") || return 1
+        if [[ $owner != 0 ]]; then warn "Review non-root owner before trusting $path."; review=1; continue; fi
+        if (( 8#$mode & 0022 )); then
+            # Only change the mode of this inode, so record metadata instead of
+            # copying an entire directory of potentially untrusted jobs.
+            printf '%s\t%s\n' "$path" "$mode" >>"$BATCH_DIR/cron-modes-before.tsv" || return 1
+            run chmod go-w -- "$path" || return 1
+            mode=$(stat -c %a -- "$path") || return 1
+            (( (8#$mode & 0022) == 0 )) || return 1
+        fi
+        ((allowed+=1))
+    done
+    say "Checked $allowed root-owned cron paths."
+    if (( review )); then warn 'Unusual cron paths require manual review; see this log.'; return 2; fi
+}
+
+batch_audit() {
+    batch_step 'Protect system cron schedules from unprivileged writes' batch_cron_permissions
+    batch_step 'Inventory listeners, startup settings and local policy' audit
+}
+
+run_default_pass() {
+    local BATCH_DIR batch_done=0 batch_review=0 batch_failed=0 batch_number=0
+    BATCH_DIR=$(mktemp -d "$STATE/pass-XXXXXXXX") || { warn 'Could not create the run report.'; return 1; }
+    printf 'Status\tTask\tLog\tReason\n' > "$BATCH_DIR/results.tsv" || return 1
+    log "Default pass: $BATCH_DIR; remove-software=$ROUND_REMOVE_SOFTWARE; stop-ftp=$ROUND_STOP_FTP; quarantine-mp3=$ROUND_QUARANTINE_MP3; UFW ports=${BATCH_UFW_PORTS:-auto}" || return 1
+    say "Running Mint defaults. Logs: $BATCH_DIR"
+    say 'Software updates run last and can restart services. Each step prints its result.'
+    batch_os
+    batch_cleanup
+    batch_network
+    batch_audit
+    batch_apps
+    printf '\nDone: %d   Review: %d   Failed: %d\n' "$batch_done" "$batch_review" "$batch_failed"
+    say "Results: $BATCH_DIR/results.tsv"
+    if [[ -e /run/reboot-required ]]; then say 'A package requested a reboot. Schedule it after checking required services.'; fi
+    (( batch_failed == 0 ))
+}
+
 show_main_menu() {
     cat <<'MENU'
 
 CyberPatriot | Linux Mint 21
+
+    A  Run default hardening now     R  Round settings
+       Applies local policy, networking, logging and software updates.
 
   Review
     3  Users                         1  System inventory
@@ -805,7 +1700,7 @@ main() {
         case $arg in
             --help|-h)
                 say 'Usage: sudo bash cyberpatriot-mint21.sh'
-                say 'Opens the interactive hardening menu.'
+                say 'Press A to run default hardening. R sets optional README-specific cleanup and required ports.'
                 return 0
                 ;;
             *) warn "Unknown option: $arg"; return 2;;
@@ -861,6 +1756,8 @@ main() {
         show_main_menu
         key 'Select: ' || break
         case $KEY in
+            a) run_default_pass;;
+            r) round_settings;;
             1) audit_menu;;
             2) extra_hardening_menu;;
             3) users_menu;;
@@ -1261,10 +2158,14 @@ lightdm_menu() {
     say 'Optional login-screen settings. Confirm the README does not require guest or automatic login.'
     say 'No graphical-session restart is performed. Changes take effect when LightDM next starts.'
     say 'Passwordless PAM rules and nopasswdlogin membership need separate review in the audit.'
-    confirm 'Disable guest sessions?' && guest=1
-    confirm 'Disable automatic user login?' && autologin=1
-    (( guest || autologin )) || return
-    confirm 'Have you tested a normal password login for an authorized administrator?' || return
+    if [[ ${1:-} == guest-only ]]; then
+        guest=1
+    else
+        confirm 'Disable guest sessions?' && guest=1
+        confirm 'Disable automatic user login?' && autologin=1
+        (( guest || autologin )) || return
+        confirm 'Have you tested a normal password login for an authorized administrator?' || return
+    fi
 
     candidate=$(mktemp "$STATE/lightdm-candidate-XXXXXXXX") || return 1
     before=$(mktemp "$STATE/lightdm-before-XXXXXXXX") || {
@@ -1333,10 +2234,10 @@ lightdm_menu() {
         rm -f -- "$candidate"
         return 1
     }
-    confirm 'Save these login-screen changes?' || {
+    if [[ ${1:-} != guest-only ]] && ! confirm 'Save these login-screen changes?'; then
         rm -f -- "$candidate"
         return
-    }
+    fi
     backup "$target" || {
         rm -f -- "$candidate"
         return 1
@@ -1371,6 +2272,7 @@ lightdm_menu() {
         say 'Saved and checked effective LightDM settings. The running desktop was not restarted.'
     fi
     rm -f -- "$candidate"
+    (( ! failed ))
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
